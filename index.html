@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BackupForge</title>
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <div id="scrim" hidden></div>
+  <aside id="drawer" aria-label="Main menu">
+    <div class="brand">
+      <img src="icon-192.png" alt="" width="48" height="48">
+      <div><strong>Backup<span>Forge</span></strong><small>Safe local backup and restore</small></div>
+    </div>
+    <nav id="nav" aria-label="Views"></nav>
+    <div class="drawer-foot">
+      <label class="switch-row"><span>Reduce motion</span><input type="checkbox" id="reduceMotion"></label>
+      <p>By A.R.J</p>
+    </div>
+  </aside>
+  <main>
+    <header>
+      <button id="menuBtn" class="icon-btn" aria-label="Open menu" aria-expanded="false"><span></span><span></span><span></span></button>
+      <div class="title-wrap"><h1 id="viewTitle">Overview</h1><p id="viewSub">Your backups at a glance</p></div>
+      <div class="header-actions"><button id="refreshBtn" class="btn ghost">Refresh</button></div>
+    </header>
+    <section id="content" tabindex="-1"></section>
+  </main>
+</div>
+<div id="modalRoot"></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="guide.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

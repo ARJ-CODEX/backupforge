@@ -1,0 +1,99 @@
+# BackupForge Guide
+
+By A.R.J. This guide mirrors the in-app Guide view.
+
+## What BackupForge does
+
+BackupForge makes safe local backups of your Ubuntu user files. A profile says which folders to protect, where snapshots are stored, which files to exclude, and how often you intend to back up.
+
+Every backup is a dated snapshot folder containing real copies of your files plus a manifest with a SHA-256 hash for each file. You can open a snapshot in your file manager and read files directly, even without BackupForge.
+
+Unchanged files are hardlinked from the previous snapshot when the filesystem allows it, so keeping many snapshots costs little extra space. Only new and changed files are copied (incremental backup).
+
+## The safety rules
+
+Dry-run first: BackupForge always shows a preview of exactly what will be copied before anything is written. Nothing runs from a stale preview; previews expire after 15 minutes.
+
+Nothing is deleted without your explicit confirmation. Deleting snapshots, overwriting files during restore, and deleting a profile all ask first and list what is affected.
+
+A backup is written to a temporary partial folder and only renamed to a real snapshot after copying and hash verification succeed. A cancelled or failed backup never leaves a half snapshot that looks complete.
+
+Symbolic links are never followed, in sources, snapshots, or restore targets. Links are listed as skipped in the preview.
+
+Restore never deletes files in the target folder. Files that exist only in the target are kept.
+
+## Creating a profile
+
+Open Profiles, choose New profile, name it, add one or more source folders, and choose a destination folder. The destination must not be inside a source folder, and a source must not be inside the destination; BackupForge refuses layouts where a backup would copy itself.
+
+Prefer an external drive or a second disk as the destination. A backup on the same disk does not protect against disk failure. The 3-2-1 rule is a good target: 3 copies of important data, on 2 kinds of storage, with 1 copy away from the computer.
+
+Exclude rules use simple patterns, one per line. A pattern without a slash matches any file or folder name, for example node_modules or *.tmp. A pattern with a slash matches the path inside the source, for example build/** or docs/*.md. The defaults exclude caches and temporary files.
+
+## Running a backup
+
+Open Backup, pick a profile, and choose Preview backup (dry run). Review new, changed, unchanged, skipped, and removed-since-last counts, the size to copy, free space, and any warnings.
+
+Choose Run backup to execute exactly that preview. Progress is shown per file and you can cancel; cancelling removes only the incomplete partial snapshot from that run.
+
+With Verify after backup enabled (the default), every file in the new snapshot is re-hashed and compared with the manifest before the snapshot is accepted.
+
+Files removed from the source are reported in the preview. They remain available in older snapshots until you explicitly delete those snapshots.
+
+## Snapshots, verification, and pruning
+
+Open Snapshots to see every snapshot for a profile with its date, file count, and size. Verify re-hashes the whole snapshot and reports mismatches or missing files by name; run it after moving a backup disk or whenever you want proof the backup is intact.
+
+An untested backup is only a hope. Verify regularly, and occasionally restore a snapshot into a scratch folder to prove the full path works.
+
+Pruning deletes only the snapshots you tick, after a confirmation that lists them. BackupForge never prunes automatically.
+
+## Restoring
+
+Open Snapshots, choose Restore for a snapshot, and pick a target folder. The restore preview classifies every file as create, overwrite, or already identical, and blocks anything that would write through a symbolic link.
+
+Confirm the preview to restore. Only listed files are written; nothing in the target is deleted. After writing, restored files are re-hashed and compared with the manifest.
+
+Restoring into a fresh empty folder first is the safest way to inspect a snapshot before overwriting live files.
+
+## Schedules
+
+A profile schedule can be manual, daily, or weekly at a chosen time. BackupForge shows the next due time and flags overdue profiles on the Overview.
+
+Install schedule timer creates a systemd user timer that runs BackupForge headlessly at the scheduled time. Your computer must be on; the timer is persistent, so a missed run catches up after sleep or shutdown. Removing the timer never touches profiles or snapshots.
+
+Scheduled runs use the same preview, copy, and verification engine as manual runs, and appear in History.
+
+## Data safety and privacy
+
+BackupForge works fully offline. It has no account, no telemetry, and no network access. Profiles and history are stored in your user configuration folder; snapshots are plain files with a JSON manifest.
+
+Snapshots are not encrypted in this version. Anyone with access to the backup disk can read them, so store the disk accordingly and consider full-disk encryption for the destination.
+
+Open files can change while being copied; close important documents before backing up. BackupForge backs up user files, not a bootable system image, and does not preserve ownership, ACLs, or extended attributes.
+
+## Troubleshooting
+
+Preview says the source is not available: check the folder still exists and the drive is mounted.
+
+Not enough free space: free space at the destination, add exclude rules for large regenerable folders, or prune old snapshots after confirmation.
+
+Verification reports a mismatch: the snapshot copy differs from its manifest. Restore that file from an older snapshot, then run a fresh backup. Treat repeated mismatches as a possible disk problem.
+
+A file is listed as skipped: it matched an exclude rule, is a symbolic link, is a special file, or could not be read. The preview gives the reason for each skipped item.
+
+The schedule timer did not run: check the Schedule view status, confirm the computer was on, and look at History for the scheduled run result.
+
+## Pro and supporting development
+
+The free version is complete for local backup, incremental snapshots, hash verification, restore preview, exclude rules, and schedules.
+
+Planned Pro capabilities include encrypted snapshots, remote destinations, and retention policies. This build contains entitlement architecture only: there is no checkout, wallet, or payment code, and nothing to buy inside the app yet.
+
+## Contributors
+
+BackupForge is owned and authored by A.R.J. A person who reports a verified bug may opt in to be credited by chosen display name and GitHub profile as a development contributor; credit is added only with verification and explicit consent, and ownership remains with A.R.J.
+
+## Platform notes
+
+BackupForge 1.0.0 is for Ubuntu/Linux x64, distributed as an AppImage and a .deb package. The AppImage needs FUSE or the --appimage-extract-and-run fallback on some systems. The .deb installs a desktop entry and icon through the system package manager. Builds are not code-signed; verify downloads against the published SHA-256 checksums.
