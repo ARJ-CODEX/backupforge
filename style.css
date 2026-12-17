@@ -145,3 +145,20 @@ body.reduce-motion *,body.reduce-motion *::before,body.reduce-motion *::after{
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.001s !important;transition-duration:.001s !important}
 }
+
+/* CSP-safe utilities (inline style attributes are blocked by style-src 'self';
+   the progress bar width is set through CSSOM in app.js, which is allowed) */
+.mt14{margin-top:14px}.mt16{margin-top:16px}.mt18{margin-top:18px}.mb16{margin-bottom:16px}
+.row-center{justify-content:center}
+.pruneBox{width:22px;height:22px;accent-color:var(--red)}
+
+/* Overflow hardening (2026-12-17 audit): history tables and stat cards must
+   contain unbroken labels/paths and oversized numbers at every size.
+   overflow-wrap:anywhere (not break-word) also shrinks table min-content. */
+body{font-variant-numeric:lining-nums tabular-nums}
+th,td{overflow-wrap:anywhere}
+.grid>*{min-width:0}
+.stat,.empty .big,.card h2,.card h3{overflow-wrap:anywhere}
+.btn{max-width:100%;overflow-wrap:anywhere}
+.chip{max-width:100%}
+@media (max-width:560px){td:first-child{min-width:0}}

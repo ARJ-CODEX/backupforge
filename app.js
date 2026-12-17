@@ -22,6 +22,29 @@ let restorePreview = null;  // {profileId, token, summary}
 let snapshotsCache = null;  // {profileId, snapshots, profileDir}
 let activeJob = null;       // {jobId, kind}
 let lastResult = null;
+let profileFormInitial = null;
+function profileFormValues() {
+  const g = id => {
+    const e = document.getElementById(id);
+    return e ? (e.type === 'checkbox' ? e.checked : e.value) : null;
+  };
+  return JSON.stringify(['pfName', 'pfSources', 'pfDest', 'pfExcludes', 'pfFreq',
+    'pfTime', 'pfWeekday', 'pfKeep', 'pfVerify'].map(g));
+}
+function profileDirty() {
+  return editingProfile !== null && profileFormInitial !== null &&
+    !!document.getElementById('pfName') && profileFormValues() !== profileFormInitial;
+}
+async function confirmDiscardProfile() {
+  if (!profileDirty()) return true;
+  const ok = await backLawConfirm({
+    title: 'Discard unsaved profile changes?',
+    body: 'This backup profile has unsaved changes. Discard them and leave, or keep editing?',
+    keepLabel: 'Keep editing', discardLabel: 'Discard changes',
+  });
+  if (ok) { editingProfile = null; profileFormInitial = null; }
+  return ok;
+}
 
 const VIEWS = [
   ['overview', 'Overview', 'Your backups at a glance'],
@@ -51,7 +74,7 @@ function confirmModal({ title, bodyHtml, confirmLabel, danger }) {
     const root = $('#modalRoot');
     root.innerHTML = `<div class="modal-back"><div class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}">
       <h2>${esc(title)}</h2><div>${bodyHtml}</div>
-      <div class="row" style="margin-top:18px">
+      <div class="row mt18">
         <button class="btn ghost" data-act="cancel">Cancel</button>
         <button class="btn ${danger ? 'danger' : ''}" data-act="ok">${esc(confirmLabel)}</button>
       </div></div></div>`;
@@ -62,10 +85,12 @@ function confirmModal({ title, bodyHtml, confirmLabel, danger }) {
     root.querySelector('[data-act=cancel]').focus();
   });
 }
-function fileList(items, emptyText) {
-  if (!items || !items.length) return `<p class="muted small">${esc(emptyText)}</p>`;
+function fileList(items, emptyText, truncated, total, limit) {
+  const notice = truncated
+    ? `<p class="muted small">Showing ${items.length} of ${total} entries (list capped at ${limit || 200}); the full count above is exact.</p>` : '';
+  if (!items || !items.length) return `<p class="muted small">${esc(emptyText)}</p>${notice}`;
   return `<ul class="filelist">${items.map(f =>
-    `<li><span class="rel">${esc(f.rel)}</span><span class="sz">${f.size != null ? esc(fmtBytes(f.size)) : esc(f.reason || '')}</span></li>`).join('')}</ul>`;
+    `<li><span class="rel">${esc(f.rel)}</span><span class="sz">${f.size != null ? esc(fmtBytes(f.size)) : esc(f.reason || '')}</span></li>`).join('')}</ul>${notice}`;
 }
 function profileOptions(selected) {
   return state.profiles.map(p =>
@@ -94,7 +119,7 @@ function viewOverview() {
     </div>
     ${!profiles.length ? `<div class="card empty"><div class="big">No backup profile yet</div>
       <p>Create a profile to protect your documents, pictures, and projects. BackupForge always previews before it writes, and never deletes without your confirmation.</p>
-      <div class="row" style="justify-content:center;margin-top:14px"><button class="btn" data-go="profiles">Create your first profile</button></div></div>` : ''}
+      <div class="row row-center mt14"><button class="btn" data-go="profiles">Create your first profile</button></div></div>` : ''}
     ${profiles.map(p => `<div class="card">
       <h2>${esc(p.name)}</h2>
       <div>${scheduleChip(p)}<span class="chip">${p.sources.length} source folder${p.sources.length === 1 ? '' : 's'}</span>
@@ -105,7 +130,8 @@ function viewOverview() {
     </div>`).join('')}
     <div class="card"><h2>Recent activity</h2>
       ${state.history.length ? `<table><tr><th>When</th><th>Event</th><th>Detail</th></tr>
-        ${state.history.slice(0, 10).map(h => `<tr><td>${esc(fmtDate(h.at))}</td><td>${esc(h.kind)}</td><td>${esc(h.detail || '')}</td></tr>`).join('')}</table>`
+        ${state.history.slice(0, 10).map(h => `<tr><td>${esc(fmtDate(h.at))}</td><td>${esc(h.kind)}</td><td>${esc(h.detail || '')}</td></tr>`).join('')}</table>
+        ${state.history.length > 10 ? `<p class="muted small">Showing the 10 most recent of ${state.historyTotal != null ? state.historyTotal : state.history.length} history entries; see Settings for more.</p>` : ''}`
         : '<p class="muted">No activity yet. Your backup, verify, restore, and prune events will appear here.</p>'}
     </div>
     <div class="notice">A backup on the same disk does not protect against disk failure. Aim for the 3-2-1 rule: 3 copies, 2 kinds of storage, 1 copy away from the computer. Verify snapshots regularly; an untested backup is only a hope.</div>
@@ -149,7 +175,7 @@ function profileForm(p) {
     <label class="switch-row"><span>Verify hashes after every backup (recommended)</span>
       <input type="checkbox" id="pfVerify" ${v.verifyAfterBackup ? 'checked' : ''}></label>
     <p class="muted small">Keeping guidance never deletes anything automatically. Pruning always asks you first and lists the snapshots.</p>
-    <div class="row" style="margin-top:14px">
+    <div class="row mt14">
       <button class="btn" id="pfSave">${isNew ? 'Create profile' : 'Save changes'}</button>
       <button class="btn ghost" id="pfCancel">Back</button>
     </div></div>`;
@@ -157,7 +183,7 @@ function profileForm(p) {
 function viewProfiles() {
   if (editingProfile !== null) return `<div class="view">${profileForm(editingProfile === 'new' ? null : state.profiles.find(p => p.id === editingProfile))}</div>`;
   return `<div class="view">
-    <div class="row" style="margin-bottom:16px"><button class="btn" id="newProfile">New profile</button></div>
+    <div class="row mb16"><button class="btn" id="newProfile">New profile</button></div>
     ${!state.profiles.length ? '<div class="card empty"><div class="big">No profiles yet</div><p>A profile defines what to back up, where snapshots go, exclude rules, and schedule.</p></div>' : ''}
     ${state.profiles.map(p => `<div class="card">
       <h2>${esc(p.name)}</h2>
@@ -191,7 +217,7 @@ function viewBackup() {
   const p = currentProfile();
   if (!p) return `<div class="view"><div class="card empty"><div class="big">Create a profile first</div>
     <p>Backup needs a profile that says what to protect and where snapshots go.</p>
-    <div class="row" style="justify-content:center;margin-top:14px"><button class="btn" data-go="profiles">Go to Profiles</button></div></div></div>`;
+    <div class="row row-center mt14"><button class="btn" data-go="profiles">Go to Profiles</button></div></div></div>`;
   const pv = backupPreview && backupPreview.profileId === p.id ? backupPreview.summary : null;
   return `<div class="view">
     <div class="card"><h2>Back up a profile</h2>
@@ -213,11 +239,11 @@ function viewBackup() {
       ${pv.destFreeBytes != null ? `Free at destination: ${esc(fmtBytes(pv.destFreeBytes))}.` : ''}
       Hash engine: ${esc(pv.hashEngine)}.</p>
       ${pv.warnings.map(w => `<div class="notice danger">${esc(w)}</div>`).join('')}
-      <h3>New files</h3>${fileList(pv.added, 'No new files.')}
-      <h3>Changed files</h3>${fileList(pv.changed, 'No changed files.')}
-      <h3>Removed since last snapshot (kept in older snapshots)</h3>${fileList(pv.removed.map(rel => ({ rel })), 'Nothing removed.')}
-      <h3>Skipped (${pv.skippedCount})</h3>${fileList(pv.skipped, 'Nothing skipped.')}
-      <div class="row" style="margin-top:16px">
+      <h3>New files</h3>${fileList(pv.added, 'No new files.', pv.addedTruncated, pv.addedCount, pv.sampleLimit)}
+      <h3>Changed files</h3>${fileList(pv.changed, 'No changed files.', pv.changedTruncated, pv.changedCount, pv.sampleLimit)}
+      <h3>Removed since last snapshot (kept in older snapshots)</h3>${fileList(pv.removed.map(rel => ({ rel })), 'Nothing removed.', pv.removedTruncated, pv.removedCount, pv.sampleLimit)}
+      <h3>Skipped (${pv.skippedCount})</h3>${fileList(pv.skipped, 'Nothing skipped.', pv.skippedTruncated, pv.skippedCount, pv.sampleLimit)}
+      <div class="row mt16">
         <button class="btn" id="runBackup" ${activeJob ? 'disabled' : ''}>Run backup exactly as previewed</button>
         <button class="btn ghost" id="discardPreview">Discard preview</button>
       </div></div>` : ''}
@@ -227,7 +253,7 @@ function viewBackup() {
 function viewSnapshots() {
   const p = currentProfile();
   if (!p) return `<div class="view"><div class="card empty"><div class="big">Create a profile first</div>
-    <div class="row" style="justify-content:center;margin-top:14px"><button class="btn" data-go="profiles">Go to Profiles</button></div></div></div>`;
+    <div class="row row-center mt14"><button class="btn" data-go="profiles">Go to Profiles</button></div></div></div>`;
   const snaps = snapshotsCache && snapshotsCache.profileId === p.id ? snapshotsCache.snapshots : null;
   const rp = restorePreview && restorePreview.profileId === p.id ? restorePreview.summary : null;
   return `<div class="view">
@@ -241,16 +267,17 @@ function viewSnapshots() {
     ${snaps ? (snaps.length ? `<div class="card"><h2>${snaps.length} snapshot${snaps.length === 1 ? '' : 's'}</h2>
       <table><tr><th>Delete</th><th>Snapshot</th><th>Files</th><th>Size</th><th>State</th><th>Actions</th></tr>
       ${snaps.map(s => `<tr>
-        <td><input type="checkbox" class="pruneBox" value="${esc(s.name)}" aria-label="Select snapshot ${esc(s.name)} for deletion" style="width:22px;height:22px;accent-color:var(--red)"></td>
+        <td><input type="checkbox" class="pruneBox" value="${esc(s.name)}" aria-label="Select snapshot ${esc(s.name)} for deletion"></td>
         <td><strong>${esc(s.name)}</strong><br><span class="muted small">${esc(fmtDate(s.createdAt))}</span></td>
         <td>${s.fileCount}</td><td>${esc(fmtBytes(s.totalBytes))}</td>
         <td>${s.manifestOk ? '<span class="chip ok">Manifest OK</span>' : '<span class="chip bad">Manifest problem</span>'}
-            ${s.verifiedAt ? '<span class="chip gold">Verified at backup</span>' : ''}</td>
+            ${s.verifiedAt ? '<span class="chip gold">Verified at backup</span>' : ''}
+            ${s.manifestTruncated ? `<span class="chip bad">Manifest truncated (${s.manifestTotalFiles} files listed)</span>` : ''}</td>
         <td><div class="row">
           <button class="btn ghost" data-verify="${esc(s.name)}">Verify</button>
           <button class="btn" data-restore="${esc(s.name)}">Restore…</button>
         </div></td></tr>`).join('')}</table>
-      <div class="row" style="margin-top:16px">
+      <div class="row mt16">
         <button class="btn danger" id="pruneBtn">Delete selected snapshots…</button>
       </div>
       <p class="muted small">Deletion always asks for confirmation and lists the snapshots. Nothing is pruned automatically.
@@ -269,10 +296,10 @@ function viewSnapshots() {
           <div><div class="stat">${rp.identicalCount}</div><p class="muted">Already identical</p></div>
         </div>
         <p>To write: <strong>${esc(fmtBytes(rp.bytesToWrite))}</strong>.</p>
-        ${rp.blocked.length ? `<div class="notice danger">Blocked (symbolic link or non-file at destination, will not be touched): ${rp.blocked.map(esc).join(', ')}</div>` : ''}
-        <h3>Files to create</h3>${fileList(rp.create, 'No new files.')}
-        <h3>Files to overwrite</h3>${fileList(rp.overwrite, 'Nothing will be overwritten.')}
-        <div class="row" style="margin-top:16px">
+        ${rp.blocked.length ? `<div class="notice danger">Blocked (${rp.blockedCount != null ? rp.blockedCount : rp.blocked.length}; symbolic link or non-file at destination, will not be touched): ${rp.blocked.map(esc).join(', ')}${rp.blockedTruncated ? ` … showing ${rp.blocked.length} of ${rp.blockedCount} (list capped at ${rp.sampleLimit || 200})` : ''}</div>` : ''}
+        <h3>Files to create</h3>${fileList(rp.create, 'No new files.', rp.createTruncated, rp.createCount, rp.sampleLimit)}
+        <h3>Files to overwrite</h3>${fileList(rp.overwrite, 'Nothing will be overwritten.', rp.overwriteTruncated, rp.overwriteCount, rp.sampleLimit)}
+        <div class="row mt16">
           <button class="btn danger" id="runRestore" ${activeJob ? 'disabled' : ''}>Restore exactly as previewed…</button>
           <button class="btn ghost" id="discardRestore">Discard preview</button>
         </div>` : ''}
@@ -335,7 +362,8 @@ function viewSettings() {
       Proprietary A.R.J License. Works fully offline; no account and no telemetry.</p></div>
     <div class="card"><h2>History</h2>
       ${state.history.length ? `<table><tr><th>When</th><th>Profile</th><th>Event</th><th>Detail</th></tr>
-        ${state.history.map(h => `<tr><td>${esc(fmtDate(h.at))}</td><td>${esc(h.profile || '')}</td><td>${esc(h.kind)}</td><td>${esc(h.detail || '')}</td></tr>`).join('')}</table>`
+        ${state.history.map(h => `<tr><td>${esc(fmtDate(h.at))}</td><td>${esc(h.profile || '')}</td><td>${esc(h.kind)}</td><td>${esc(h.detail || '')}</td></tr>`).join('')}</table>
+        ${state.historyTruncated ? `<p class="muted small">Showing the ${state.history.length} most recent of ${state.historyTotal} history entries (list capped at ${state.historyLimit}).</p>` : ''}`
         : '<p class="muted">No history yet.</p>'}
     </div>
   </div>`;
@@ -354,12 +382,14 @@ function render() {
   bind();
   if (view === 'schedule') refreshTimerStatus();
 }
-function go(next) {
+async function go(next) {
+  if (editingProfile !== null && !(await confirmDiscardProfile())) return false;
   view = next;
   closeDrawer();
   render();
   $('#content').focus({ preventScroll: true });
   window.scrollTo(0, 0);
+  return true;
 }
 function closeDrawer() {
   $('#drawer').classList.remove('open');
@@ -367,11 +397,12 @@ function closeDrawer() {
   $('#menuBtn').setAttribute('aria-expanded', 'false');
 }
 async function refresh() {
+  const keepForm = profileDirty();
   state = await call(api.state());
   if (!selectedProfile && state.profiles.length) selectedProfile = state.profiles[0].id;
   document.body.classList.toggle('reduce-motion', !!state.settings.reduceMotion);
   $('#reduceMotion').checked = !!state.settings.reduceMotion;
-  render();
+  if (!keepForm) render();
 }
 async function refreshTimerStatus() {
   for (const p of state.profiles) {
@@ -389,6 +420,7 @@ async function loadSnapshots(profileId) {
 
 /* ---------------- events ---------------- */
 function bind() {
+  if (document.getElementById('pfName')) profileFormInitial = profileFormValues();
   document.querySelectorAll('#nav [data-view]').forEach(b =>
     b.addEventListener('click', () => go(b.dataset.view)));
   document.querySelectorAll('[data-go]').forEach(b =>
@@ -428,7 +460,9 @@ function bind() {
   const newBtn = $('#newProfile');
   if (newBtn) newBtn.addEventListener('click', () => { editingProfile = 'new'; render(); });
   const pfCancel = $('#pfCancel');
-  if (pfCancel) pfCancel.addEventListener('click', () => { editingProfile = null; render(); });
+  if (pfCancel) pfCancel.addEventListener('click', async () => {
+    if (await confirmDiscardProfile()) { editingProfile = null; profileFormInitial = null; render(); }
+  });
   const pfAdd = $('#pfAddSource');
   if (pfAdd) pfAdd.addEventListener('click', async () => {
     const r = await call(api.pickFolder('Choose a source folder')).catch(e => ({ path: null, err: e }));
@@ -463,7 +497,7 @@ function bind() {
     try {
       const saved = await call(api.saveProfile(profile));
       selectedProfile = saved.id;
-      editingProfile = null;
+      editingProfile = null; profileFormInitial = null;
       backupPreview = restorePreview = snapshotsCache = null;
       toast(`Profile saved: ${saved.name}`);
       await refresh();
@@ -509,7 +543,7 @@ function bind() {
         const r = await call(api.verify(selectedProfile, b.dataset.verify));
         lastResult = r.ok
           ? { ok: true, text: `Snapshot ${b.dataset.verify} verified: all ${r.checked} file hashes match the manifest.` }
-          : { ok: false, text: `Snapshot ${b.dataset.verify} has problems: ${r.mismatches.length} mismatched, ${r.missing.length} missing. ${(r.mismatches.concat(r.missing)).slice(0, 8).join(', ')}` };
+          : { ok: false, text: `Snapshot ${b.dataset.verify} has problems: ${r.mismatches.length} mismatched, ${r.missing.length} missing. ${(r.mismatches.concat(r.missing)).slice(0, 8).join(', ')}${r.mismatches.length + r.missing.length > 8 ? ` … and ${r.mismatches.length + r.missing.length - 8} more (list truncated)` : ''}` };
         await refresh();
       } catch (e) { toast(e.message); render(); }
     }));
@@ -607,7 +641,10 @@ $('#menuBtn').addEventListener('click', () => {
 });
 $('#scrim').addEventListener('click', closeDrawer);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
-$('#refreshBtn').addEventListener('click', () => refresh().catch(e => toast(e.message)));
+$('#refreshBtn').addEventListener('click', async () => {
+  if (profileDirty() && !(await confirmDiscardProfile())) return;
+  refresh().catch(e => toast(e.message));
+});
 $('#reduceMotion').addEventListener('change', async e => {
   state.settings = await call(api.setSettings(e.target.checked));
   document.body.classList.toggle('reduce-motion', e.target.checked);
@@ -633,3 +670,87 @@ api.onJobDone(async ({ jobId, ok, result, error, cancelled }) => {
   await refresh().catch(() => render());
 });
 refresh().catch(e => { $('#content').innerHTML = `<div class="card"><h2>Could not load</h2><p>${esc(e.message)}</p></div>`; });
+
+/* ---------- Back law (2026-12-17) ----------
+   Internal Back/navigation is immediate unless unsaved changes or a running
+   operation would be lost; then a clear Keep/Discard (or Stay/Cancel)
+   choice is shown. The renderer also reports dirty/running state to the
+   main process, which asks Stay / Exit before the window closes. */
+function backLawConfirm({ title, body, keepLabel = 'Keep editing', discardLabel = 'Discard' }) {
+  return new Promise(resolve => {
+    const overlay = document.createElement('div');
+    overlay.setAttribute('role', 'alertdialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', title);
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;display:flex;' +
+      'align-items:center;justify-content:center;padding:18px;box-sizing:border-box;' +
+      'background:rgba(0,0,0,.72)';
+    const card = document.createElement('div');
+    card.style.cssText = 'box-sizing:border-box;width:min(440px,92vw);max-height:88vh;overflow:auto;' +
+      'background:linear-gradient(160deg,#1c1a17,#0a0a0c 55%);color:#f5efe2;' +
+      'border:1px solid #e8b33c;border-radius:16px;padding:22px;' +
+      'box-shadow:0 18px 50px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.14);' +
+      'font:15px/1.5 system-ui,sans-serif';
+    const h = document.createElement('h2');
+    h.textContent = title;
+    h.style.cssText = 'margin:0 0 10px;font-size:19px;color:#ffd977;overflow-wrap:anywhere';
+    const p = document.createElement('p');
+    p.textContent = body;
+    p.style.cssText = 'margin:0 0 18px;color:#e8e0cd;overflow-wrap:anywhere';
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap';
+    const keep = document.createElement('button');
+    keep.type = 'button'; keep.textContent = keepLabel;
+    keep.style.cssText = 'min-height:44px;padding:10px 18px;border-radius:10px;cursor:pointer;' +
+      'background:transparent;color:#ffd977;border:1px solid #e8b33c;font:inherit;font-weight:600';
+    const discard = document.createElement('button');
+    discard.type = 'button'; discard.textContent = discardLabel;
+    discard.style.cssText = 'min-height:44px;padding:10px 18px;border-radius:10px;cursor:pointer;' +
+      'background:linear-gradient(160deg,#ff4d55,#b3001b);color:#fff;border:1px solid #ff8a90;' +
+      'font:inherit;font-weight:700;box-shadow:inset 0 1px 0 rgba(255,255,255,.35)';
+    const done = value => {
+      document.removeEventListener('keydown', onKey, true);
+      overlay.remove();
+      resolve(value);
+    };
+    const onKey = e => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
+    };
+    document.addEventListener('keydown', onKey, true);
+    keep.addEventListener('click', () => done(false));
+    discard.addEventListener('click', () => done(true));
+    overlay.addEventListener('click', e => { if (e.target === overlay) done(false); });
+    row.append(keep, discard);
+    card.append(h, p, row);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+    keep.focus();
+  });
+}
+let __backLawLastState = '';
+function backLawReport(bridge, dirty, running, detail) {
+  const state = { dirty: !!dirty, running: !!running, detail: detail || '' };
+  const key = JSON.stringify(state);
+  if (key === __backLawLastState) return;
+  __backLawLastState = key;
+  try {
+    if (bridge && typeof bridge.reportExitState === 'function') bridge.reportExitState(state);
+  } catch { /* main process also tracks running work itself */ }
+}
+function backLawWatch(bridge, check) {
+  const tick = () => {
+    try {
+      const r = check() || {};
+      backLawReport(bridge, r.dirty, r.running, r.detail);
+    } catch { /* a transient DOM state must never break the app */ }
+  };
+  tick();
+  setInterval(tick, 600);
+}
+
+backLawWatch(window.backupForge, () => ({
+  dirty: profileDirty(),
+  running: !!activeJob,
+  detail: activeJob ? `A ${activeJob.kind} is running.`
+    : profileDirty() ? 'The backup profile editor has unsaved changes.' : '',
+}));

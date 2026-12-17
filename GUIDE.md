@@ -96,4 +96,8 @@ BackupForge is owned and authored by A.R.J. A person who reports a verified bug 
 
 ## Platform notes
 
-BackupForge 1.0.0 is for Ubuntu/Linux x64, distributed as an AppImage and a .deb package. The AppImage needs FUSE or the --appimage-extract-and-run fallback on some systems. The .deb installs a desktop entry and icon through the system package manager. Builds are not code-signed; verify downloads against the published SHA-256 checksums.
+BackupForge 1.0.1 is for Ubuntu/Linux x64, distributed as an AppImage and a .deb package. The AppImage needs FUSE or the --appimage-extract-and-run fallback on some systems. The .deb installs a desktop entry and icon through the system package manager. Builds are not code-signed; verify downloads against the published SHA-256 checksums.
+
+## Closing the app and unsaved changes
+
+Closing the BackupForge window always asks Stay or Exit first, so the app never closes by accident from its main screen. The question is stronger when there are unsaved changes or work is running, and choosing Stay leaves everything untouched. Leaving the profile editor with unsaved changes asks whether to discard them or keep editing. If a backup or restore is running, exiting cancels it safely and removes any partial snapshot before the app closes. After you confirm Exit, BackupForge stops its own helper processes and waits for cleanup, so no zombie or orphaned processes are left behind. Your saved data and settings are preserved.

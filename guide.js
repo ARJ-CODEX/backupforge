@@ -58,4 +58,7 @@ window.BF_GUIDE = [
   { h: 'Contributors', body: [
     'BackupForge is owned and authored by A.R.J. A person who reports a verified bug may opt in to be credited by chosen display name and GitHub profile as a development contributor; credit is added only with verification and explicit consent, and ownership remains with A.R.J.',
   ]},
+  { h: 'Closing the app and unsaved changes', body: [
+    'Closing the BackupForge window always asks Stay or Exit first, so the app never closes by accident from its main screen. The question is stronger when there are unsaved changes or work is running, and choosing Stay leaves everything untouched. Leaving the profile editor with unsaved changes asks whether to discard them or keep editing. If a backup or restore is running, exiting cancels it safely and removes any partial snapshot before the app closes. After you confirm Exit, BackupForge stops its own helper processes and waits for cleanup, so no zombie or orphaned processes are left behind. Your saved data and settings are preserved.',
+  ]},
 ];

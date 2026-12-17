@@ -12,15 +12,33 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { runChild, killChildTree } = require('./run-child');
 const core = require('./core');
 
 const MANIFEST = 'backupforge-manifest.json';
 const MAX_FILES = 500_000;
 const children = new Set();
-function killChildren() { for (const c of children) { try { c.kill('SIGKILL'); } catch {} } children.clear(); }
+function killChildren() { for (const c of children) killChildTree(c, 'SIGKILL'); children.clear(); }
 
 async function exists(p) { try { await fsp.lstat(p); return true; } catch { return false; } }
+/* Resolve symlinks in the existing part of a path (the tail may not exist
+   yet), so overlap/containment checks see where writes would really go. */
+async function realpathLoose(p) {
+  let cur = path.resolve(p);
+  const tail = [];
+  for (;;) {
+    try { return path.join(await fsp.realpath(cur), ...tail.reverse()); }
+    catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(p);
+      tail.push(path.basename(cur)); cur = parent;
+    }
+  }
+}
+async function assertNoRealOverlap(a, b, message) {
+  const [ra, rb] = await Promise.all([realpathLoose(a), realpathLoose(b)]);
+  if (core.isInside(ra, rb) || core.isInside(rb, ra)) throw new Error(message);
+}
 async function freeBytes(dir) {
   try { const s = await fsp.statfs(dir); return Number(s.bavail) * Number(s.bsize); }
   catch { return null; }
@@ -84,7 +102,8 @@ async function listSnapshots(profile) {
         createdAt: meta && typeof meta.createdAt === 'string' ? meta.createdAt : null,
         fileCount: clean.files.length,
         totalBytes: clean.files.reduce((a, f) => a + f.size, 0),
-        manifestOk: clean.ok,
+        manifestOk: clean.ok, manifestTruncated: !!clean.truncated,
+        manifestTotalFiles: clean.totalFiles || clean.files.length,
         verifiedAt: meta && typeof meta.verifiedAt === 'string' ? meta.verifiedAt : null,
       });
     } catch {}
@@ -125,26 +144,15 @@ async function hashFiles(absPaths, opts = {}) {
   const fb = await hashFilesNode(absPaths);
   return { ...fb, engine: 'node' };
 }
-function runHelper(helper, absPaths, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    let child;
-    try { child = spawn(helper, [], { stdio: ['pipe', 'pipe', 'pipe'] }); }
-    catch (e) { return reject(e); }
-    children.add(child);
-    let out = '', err = '', done = false;
-    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, timeoutMs);
-    child.stdout.on('data', d => { out += d; if (out.length > 512 * 1024 * 1024) { try { child.kill('SIGKILL'); } catch {} } });
-    child.stderr.on('data', d => { if (err.length < 100_000) err += d; });
-    child.on('error', e => finish(e));
-    child.on('close', code => finish(code === 0 ? null : new Error(`Hasher exited with code ${code}: ${err.slice(0, 300)}`)));
-    function finish(e) {
-      if (done) return; done = true;
-      clearTimeout(timer); children.delete(child);
-      if (e) reject(e); else resolve(out);
-    }
-    child.stdin.on('error', () => {});
-    child.stdin.end(Buffer.from(absPaths.join('\0') + '\0', 'utf8'));
-  });
+async function runHelper(helper, absPaths, timeoutMs) {
+  const r = await runChild(helper, [], { timeoutMs, children,
+    maxOut: 512 * 1024 * 1024, maxErr: 100_000,
+    stdinData: Buffer.from(absPaths.join('\0') + '\0', 'utf8') });
+  if (r.truncated)
+    throw new Error('Hasher output exceeded the size cap and was truncated; falling back to Node hashing.');
+  if (r.code !== 0)
+    throw new Error(`Hasher exited with code ${r.code}: ${r.err.slice(0, 300)}${r.errTruncated ? ' (error output truncated)' : ''}`);
+  return r.out;
 }
 async function hashFilesNode(absPaths, concurrency = 8) {
   const hashes = new Map(), errors = [];
@@ -169,6 +177,16 @@ async function hashFilesNode(absPaths, concurrency = 8) {
    manifest (plus all files when there is no previous snapshot), so unchanged
    detection is hash-true, not mtime-only. */
 async function planBackup(profile, opts = {}) {
+  if (core.isForbiddenSystemPath(profile.destination))
+    throw new Error('Destination cannot be inside /proc, /sys, or /dev.');
+  for (const source of profile.sources) {
+    if (core.isForbiddenSystemPath(source))
+      throw new Error(`Source is a system pseudo-filesystem and cannot be backed up: ${source}`);
+    // Lexical checks in validateProfile cannot see a destination that is
+    // a symlink into a source (or the reverse); compare resolved paths.
+    await assertNoRealOverlap(profile.destination, source,
+      'Destination and source overlap after resolving symbolic links; choose separate folders.');
+  }
   const compiled = core.compileExcludes(profile.excludes);
   const prefixes = sourcePrefixes(profile.sources);
   const scan = [], skipped = [];
@@ -209,6 +227,8 @@ async function planBackup(profile, opts = {}) {
   const cls = core.classify(hashable, prev);
   const destFree = await freeBytes(profile.destination).catch(() => null);
   const warnings = [];
+  if (compiled.truncated)
+    warnings.push(`Exclude list truncated: ${compiled.total} patterns given, only the first ${core.MAX_EXCLUDES} were applied.`);
   if (destFree !== null && cls.bytesToCopy > destFree)
     warnings.push(`Not enough free space at the destination: need about ${core.formatBytes(cls.bytesToCopy)}, free ${core.formatBytes(destFree)}.`);
   const home = require('os').homedir();
@@ -227,9 +247,13 @@ async function planBackup(profile, opts = {}) {
 
 async function copyFileAtomic(src, dest) {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
-  const tmp = dest + '.bf-tmp-' + process.pid;
-  await fsp.copyFile(src, tmp);
-  await fsp.rename(tmp, dest);
+  // Unique temp name per copy: concurrent operations can never overwrite
+  // each other's pending file.
+  const tmp = `${dest}.bf-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    await fsp.copyFile(src, tmp, fs.constants.COPYFILE_EXCL);
+    await fsp.rename(tmp, dest);
+  } catch (e) { await fsp.rm(tmp, { force: true }).catch(() => {}); throw e; }
 }
 
 async function pool(items, concurrency, worker) {
@@ -243,18 +267,31 @@ async function pool(items, concurrency, worker) {
 async function executeBackup(profile, plan, opts = {}) {
   const base = profileDir(profile);
   await fsp.mkdir(base, { recursive: true });
-  let name = core.snapshotName(new Date());
-  let n = 2;
-  while (await exists(path.join(base, name))) name = `${core.snapshotName(new Date())}-${n++}`;
-  const partial = path.join(base, `.partial-${name}`);
-  const finalDir = path.join(base, name);
+  for (const source of profile.sources)
+    await assertNoRealOverlap(base, source,
+      'Destination and source overlap after resolving symbolic links; backup refused.');
+  // Claim a brand-new .partial folder. A .partial left by a crashed or
+  // concurrent run is a pending recovery record: never reuse, overwrite,
+  // or delete it; pick the next free snapshot name instead.
+  let name = null, partial = null, finalDir = null;
+  for (let n = 1; n < 1000 && !partial; n++) {
+    const candidate = n === 1 ? core.snapshotName(new Date())
+      : `${core.snapshotName(new Date())}-${n}`;
+    if (await exists(path.join(base, candidate))) continue;
+    try {
+      await fsp.mkdir(path.join(base, `.partial-${candidate}`)); // exclusive
+      name = candidate;
+      partial = path.join(base, `.partial-${candidate}`);
+      finalDir = path.join(base, candidate);
+    } catch (e) { if (e.code !== 'EEXIST') throw e; }
+  }
+  if (!partial) throw new Error('Could not claim a fresh snapshot folder; too many pending partial snapshots.');
   const prevDir = plan.previousSnapshot ? path.join(base, plan.previousSnapshot) : null;
   const toCopy = [...plan.added, ...plan.changed];
   const total = plan.scan.length;
   let done = 0, linked = 0, copied = 0;
   const failures = [];
   try {
-    await fsp.mkdir(partial, { recursive: true });
     const checkCancel = () => {
       if (opts.isCancelled && opts.isCancelled())
         throw Object.assign(new Error('Backup cancelled by user.'), { cancelled: true });
@@ -298,6 +335,8 @@ async function executeBackup(profile, plan, opts = {}) {
         .map(f => ({ rel: f.rel, size: f.size, mtimeMs: f.mtimeMs, hash: f.hash }))
         .sort((a, b) => a.rel.localeCompare(b.rel)),
       skipped: plan.skipped.slice(0, 5000),
+      skippedTotal: plan.skipped.length,
+      skippedTruncated: plan.skipped.length > 5000,
       failures,
     };
     await fsp.writeFile(path.join(partial, MANIFEST), JSON.stringify(manifest, null, 1), 'utf8');
@@ -311,7 +350,8 @@ async function executeBackup(profile, plan, opts = {}) {
       await fsp.writeFile(path.join(partial, MANIFEST), JSON.stringify(manifest, null, 1), 'utf8');
     }
     await fsp.rename(partial, finalDir);
-    return { snapshot: name, path: finalDir, copied, linked, failures, verify, fileCount: manifest.files.length, bytesTotal: plan.bytesTotal, bytesCopied: plan.bytesToCopy };
+    return { snapshot: name, path: finalDir, copied, linked, failures, verify, fileCount: manifest.files.length, bytesTotal: plan.bytesTotal, bytesCopied: plan.bytesToCopy,
+      skippedTotal: plan.skipped.length, skippedTruncated: plan.skipped.length > 5000 };
   } catch (e) {
     // Only ever remove the .partial folder this run created, after a path check.
     if (path.dirname(partial) === base && path.basename(partial).startsWith('.partial-')) {
@@ -322,12 +362,21 @@ async function executeBackup(profile, plan, opts = {}) {
 }
 
 async function verifySnapshotDir(dir, manifestFiles, opts = {}) {
-  const absList = manifestFiles.map(f => path.join(dir, f.rel));
-  const { hashes, errors, engine } = await hashFiles(absList, opts);
-  const mismatches = [], missing = [];
+  // Every manifest file is checked. A file whose real path escapes the
+  // snapshot through a symlinked folder counts as missing, never hashed
+  // from outside the snapshot.
+  const realDir = await fsp.realpath(dir).catch(() => path.resolve(dir));
+  const safe = [], missing = [];
   for (const f of manifestFiles) {
     const abs = path.join(dir, f.rel);
-    const h = hashes.get(abs);
+    const real = await fsp.realpath(abs).catch(() => null);
+    if (!real || !core.isInside(real, realDir)) missing.push(f.rel);
+    else safe.push(f);
+  }
+  const { hashes, errors, engine } = await hashFiles(safe.map(f => path.join(dir, f.rel)), opts);
+  const mismatches = [];
+  for (const f of safe) {
+    const h = hashes.get(path.join(dir, f.rel));
     if (!h) missing.push(f.rel);
     else if (h !== f.hash) mismatches.push(f.rel);
   }
@@ -336,6 +385,9 @@ async function verifySnapshotDir(dir, manifestFiles, opts = {}) {
 async function verifySnapshot(profile, snapshotName, opts = {}) {
   if (!core.SNAPSHOT_RE.test(snapshotName || '')) throw new Error('Invalid snapshot name.');
   const dir = path.join(profileDir(profile), snapshotName);
+  const dirStat = await fsp.lstat(dir).catch(() => null);
+  if (!dirStat || !dirStat.isDirectory() || dirStat.isSymbolicLink())
+    throw new Error('Snapshot folder is missing or is a symbolic link; refused.');
   const m = await readManifest(dir);
   if (!m.ok) return { ok: false, checked: 0, mismatches: [], missing: [], manifestErrors: m.errors };
   const r = await verifySnapshotDir(dir, m.files, opts);
@@ -347,9 +399,16 @@ async function planRestore(profile, snapshotName, targetDir, opts = {}) {
   if (!core.SNAPSHOT_RE.test(snapshotName || '')) throw new Error('Invalid snapshot name.');
   const target = core.normPath(targetDir || '');
   if (!target || target === '/') throw new Error('Choose a valid restore target folder.');
+  if (core.isForbiddenSystemPath(target))
+    throw new Error('Restore target cannot be inside /proc, /sys, or /dev.');
   const snapDir = path.join(profileDir(profile), snapshotName);
+  const snapStat = await fsp.lstat(snapDir).catch(() => null);
+  if (!snapStat || !snapStat.isDirectory() || snapStat.isSymbolicLink())
+    throw new Error('Snapshot folder is missing or is a symbolic link; refused.');
   if (core.isInside(target, snapDir) || core.isInside(snapDir, target))
     throw new Error('Restore target must not be inside the snapshot, and the snapshot must not be inside the target.');
+  await assertNoRealOverlap(target, snapDir,
+    'Restore target and snapshot overlap after resolving symbolic links; refused.');
   const m = await readManifest(snapDir);
   if (!m.ok) throw new Error(`Snapshot manifest is not trustworthy: ${m.errors.slice(0, 3).join(' ')}`);
   const existing = new Map();
@@ -382,6 +441,8 @@ async function planRestore(profile, snapshotName, targetDir, opts = {}) {
    deletes anything in the target. Verifies hashes after writing. */
 async function executeRestore(profile, plan, opts = {}) {
   const snapDir = path.join(profileDir(profile), plan.snapshot);
+  const realSnap = await fsp.realpath(snapDir).catch(() => null);
+  if (!realSnap) throw new Error('Snapshot folder is not available.');
   const write = [...plan.create, ...plan.overwrite];
   const failures = [];
   let done = 0;
@@ -408,6 +469,9 @@ async function executeRestore(profile, plan, opts = {}) {
       if (!core.isInside(realParent, realTarget)) throw new Error('Target path escapes through a symbolic link; refused.');
       const lst = await fsp.lstat(dest).catch(() => null);
       if (lst && lst.isSymbolicLink()) throw new Error('Destination is a symbolic link; refused.');
+      const realSrc = await fsp.realpath(path.join(snapDir, f.rel)).catch(() => null);
+      if (!realSrc || !core.isInside(realSrc, realSnap))
+        throw new Error('Snapshot file resolves outside the snapshot; refused.');
       await copyFileAtomic(path.join(snapDir, f.rel), dest);
     } catch (e) {
       if (e.cancelled) throw e;
@@ -426,13 +490,18 @@ async function executeRestore(profile, plan, opts = {}) {
    Caller must have obtained explicit user confirmation listing them. */
 async function pruneSnapshots(profile, names) {
   const base = profileDir(profile);
+  const realBase = await fsp.realpath(base).catch(() => null);
   const removed = [], refused = [];
   for (const name of names) {
-    if (!core.SNAPSHOT_RE.test(name || '')) { refused.push(name); continue; }
+    if (!core.SNAPSHOT_RE.test(name || '') || !realBase) { refused.push(name); continue; }
     const full = path.join(base, name);
     if (path.dirname(full) !== base) { refused.push(name); continue; }
     const st = await fsp.lstat(full).catch(() => null);
     if (!st || !st.isDirectory() || st.isSymbolicLink()) { refused.push(name); continue; }
+    // The snapshot's real parent must be this profile's real folder, so a
+    // swapped symlink component cannot redirect deletion elsewhere.
+    const realFull = await fsp.realpath(full).catch(() => null);
+    if (!realFull || path.dirname(realFull) !== realBase) { refused.push(name); continue; }
     await fsp.rm(full, { recursive: true, force: false });
     removed.push(name);
   }
@@ -441,6 +510,6 @@ async function pruneSnapshots(profile, names) {
 
 module.exports = {
   MANIFEST, profileDir, listSnapshots, readManifest, hashFiles, hashFilesNode,
-  planBackup, executeBackup, verifySnapshot, planRestore, executeRestore,
-  pruneSnapshots, freeBytes, killChildren, sourcePrefixes,
+  planBackup, executeBackup, verifySnapshot, verifySnapshotDir, planRestore, executeRestore,
+  pruneSnapshots, freeBytes, killChildren, sourcePrefixes, realpathLoose,
 };

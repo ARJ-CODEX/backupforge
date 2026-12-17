@@ -1,6 +1,7 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('backupForge', {
+  reportExitState: state => { ipcRenderer.invoke('back-law:state', state).catch(() => {}); },
   state: () => ipcRenderer.invoke('bf:state'),
   setSettings: reduceMotion => ipcRenderer.invoke('bf:settings', { reduceMotion }),
   pickFolder: title => ipcRenderer.invoke('bf:pick-folder', { title }),

@@ -1,3 +1,20 @@
+# BackupForge 1.0.1
+
+Back-law release by A.R.J. Native Linux desktop application: AppImage and
+.deb (x64), unsigned; verify downloads against SHA256SUMS.
+
+- Closing the window now asks Stay / Exit first, with stronger wording when
+  unsaved changes or a running operation would be lost.
+- Internal Back/navigation is immediate unless unsaved data or a running
+  operation is at stake, then it asks with clear Keep/Discard options.
+- A confirmed exit runs cleanup and waits for helper processes to end, so
+  no zombie or orphaned processes remain. Saved data and settings are
+  preserved.
+
+- Similar-bugs audit fixes: a crashed run's partial snapshot is never reused or deleted by the next backup, pending profile/history saves flush on quit and cannot be overwritten by an older write, helper processes are killed as a whole process group, symlink-resolved path checks guard backup/restore/prune (with /proc, /sys, and /dev refused), and inline styles blocked by the strict CSP became CSS classes.
+
+---
+
 # BackupForge 1.0.0
 
 Safe local backup and restore for Ubuntu user files, by A.R.J.

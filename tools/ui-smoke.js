@@ -2,7 +2,7 @@
 /* BackupForge UI smoke by A.R.J: renders every view at desktop/tablet/phone
    sizes with hostile sample data, checks horizontal overflow, navigation,
    preview rendering, XSS escaping, and animation frame budget.
-   Run: xvfb-run -a npx electron tools/ui-smoke.js */
+   Run: xvfb-run -a npx electron --no-sandbox tools/ui-smoke.js */
 const { app, BrowserWindow } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -41,6 +41,139 @@ app.whenReady().then(async () => {
       check(`no horizontal overflow ${v} @${w}px`, overflow <= 1, `overflow ${overflow}px`);
     }
   }
+
+
+  /* ---- OVERFLOW AUDIT (2026-12-17) ----
+     Every view at 800x600, 1024x768, 1280x800 and large root font (22px),
+     with hostile seeded data: no document horizontal scroll, no visible
+     element beyond the viewport, no text container overflowing its frame
+     (intentional ellipsis / scrollable wrappers allowed), big numbers
+     inside their card. Failure screenshots go to
+     ../../desktop-overflow-audit-2026-12-17-shots/backupforge/. */
+const AUDIT = `(() => {
+  const vw = document.documentElement.clientWidth;
+  const out = [];
+  const docOver = Math.max(document.documentElement.scrollWidth,
+    document.body ? document.body.scrollWidth : 0) - vw;
+  if (docOver > 1) out.push('document horizontal overflow ' + docOver + 'px');
+  const name = el => {
+    let s = el.tagName.toLowerCase();
+    if (el.id) s += '#' + el.id;
+    if (el.className && typeof el.className === 'string')
+      s += '.' + el.className.trim().split(/\\s+/).slice(0, 3).join('.');
+    const t = (el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
+    return s + (t ? ' "' + t + '"' : '');
+  };
+  const scrollableAncestor = el => {
+    for (let p = el.parentElement; p; p = p.parentElement) {
+      const o = getComputedStyle(p).overflowX;
+      if (o === 'auto' || o === 'scroll' || o === 'hidden' || o === 'clip') return p;
+    }
+    return null;
+  };
+  const els = document.querySelectorAll('body *');
+  for (const el of els) {
+    if (el.closest('#drawer')) {
+      const d = document.querySelector('#drawer');
+      const dr = d.getBoundingClientRect();
+      // Closed off-canvas drawer (incl. mid-transition after a resize).
+      if (!d.classList.contains('open') && (d.hidden || dr.right <= 0 ||
+          getComputedStyle(d).position === 'fixed')) continue;
+    }
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    const r = el.getBoundingClientRect();
+    if (!r.width && !r.height) continue;
+    const clipped = scrollableAncestor(el);
+    if (!clipped && (r.right > vw + 1 || r.left < -1)) {
+      out.push('viewport-overflow ' + name(el) +
+        ' left=' + Math.round(r.left) + ' right=' + Math.round(r.right) + ' vw=' + vw);
+    }
+    const tag = el.tagName;
+    if (['INPUT', 'SELECT', 'TEXTAREA', 'CANVAS', 'SVG', 'IMG', 'BR'].includes(tag)) continue;
+    if (cs.overflowX !== 'visible') continue; // scrollable/ellipsis/clipped by design
+    const hasText = [...el.childNodes].some(n =>
+      n.nodeType === 3 && n.textContent.trim());
+    if (!hasText && !el.children.length) continue;
+    if (hasText && el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0) {
+      out.push('text-overflow ' + name(el) + ' scrollW=' + el.scrollWidth +
+        ' clientW=' + el.clientWidth);
+    }
+  }
+  // Big numbers / timers must sit fully inside their card and the viewport.
+  for (const el of document.querySelectorAll(
+      '.big, .value, .stat, .score, #healthScore, #scoreValue')) {
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none') continue;
+    const r = el.getBoundingClientRect();
+    if (!r.width) continue;
+    const card = el.closest('.card, .panel, .ring, .score-ring');
+    if (card) {
+      const c = card.getBoundingClientRect();
+      if (r.left < c.left - 1 || r.right > c.right + 1)
+        out.push('big-number-outside-card ' + name(el) +
+          ' left=' + Math.round(r.left) + ' right=' + Math.round(r.right) +
+          ' card=' + Math.round(c.left) + '..' + Math.round(c.right));
+    }
+    if (el.scrollWidth > el.clientWidth + 1)
+      out.push('big-number-clipped ' + name(el) + ' scrollW=' + el.scrollWidth +
+        ' clientW=' + el.clientWidth);
+  }
+  return [...new Set(out)].slice(0, 25);
+})()`;
+  const shotDir = process.env.OVERFLOW_SHOTS || path.join(__dirname, '..', '..',
+    'desktop-overflow-audit-2026-12-17-shots', 'backupforge');
+  fs.mkdirSync(shotDir, { recursive: true });
+  let overflowShots = 0;
+  const overflowActions = {
+    profiles: [['edit-form', "document.querySelector('[data-edit]')?.click();"]],
+    backup: [['preview', "document.querySelector('#planBackup')?.click();"]],
+    snapshots: [['list', "document.querySelector('#loadSnaps')?.click();"],
+      ['restore-preview', "const t=document.querySelector('#restoreTarget'); if(t) t.value='/home/user/Recovered'; document.querySelector('#planRestore')?.click();"]],
+  };
+  async function overflowAudit(label) {
+    const violations = await js(AUDIT);
+    check('overflow ' + label, Array.isArray(violations) && !violations.length,
+      violations && violations.length ? violations.join(' | ') : '');
+    if (violations && violations.length && overflowShots < 40) {
+      overflowShots++;
+      const file = path.join(shotDir, label.replace(/[^a-z0-9]+/gi, '_') + '.png');
+      try { fs.writeFileSync(file, (await win.capturePage()).toPNG()); } catch {}
+    }
+  }
+  for (const [w, h, font] of [[800, 600, ''], [1024, 768, ''], [1280, 800, ''],
+      [800, 600, '22px'], [1280, 800, '22px']]) {
+    win.setSize(w, h); await sleep(280);
+    await js(`document.documentElement.style.fontSize = '${font}'`);
+    await sleep(180);
+    const tag = `@${w}x${h}${font ? ' font22' : ''}`;
+    for (const v of views) {
+      await js(`(async () => {
+        const btn = document.querySelector('[data-view="${v}"]');
+        if (!btn) return;
+        const r = btn.getBoundingClientRect();
+        if (!(r.width > 0 && r.left >= -1 &&
+            r.right <= document.documentElement.clientWidth + 1)) {
+          document.querySelector('#menuBtn')?.click();
+          await new Promise(r2 => setTimeout(r2, 350));
+        }
+        document.querySelector('[data-view="${v}"]')?.click();
+      })()`);
+      await sleep(450);
+      await overflowAudit(`${v} ${tag}`);
+      for (const [stepLabel, code] of (overflowActions[v] || [])) {
+        await js(`(() => { try { ${code} } catch (e) {} })()`);
+        await sleep(500);
+        await overflowAudit(`${v}+${stepLabel} ${tag}`);
+      }
+      // Leave any edit form / modal so the next view starts clean.
+      await js(`document.dispatchEvent(new KeyboardEvent('keydown',
+        { key: 'Escape', bubbles: true }));
+        document.querySelector('#pfCancel')?.click();`);
+      await sleep(200);
+    }
+  }
+  await js(`document.documentElement.style.fontSize = ''`);
 
   // Backup preview journey.
   win.setSize(1180, 800); await sleep(250);

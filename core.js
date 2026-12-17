@@ -3,6 +3,7 @@
    so every rule here is unit-testable and shared by UI, engine, and tests. */
 
 const MAX_NAME = 80, MAX_SOURCES = 32, MAX_EXCLUDES = 200, MAX_PATTERN = 300;
+const MAX_MANIFEST_FILES = 2_000_000;
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const DEFAULT_EXCLUDES = ['.cache', 'node_modules', '.Trash', '*.tmp', '*.part', '.backupforge-partial*'];
 
@@ -27,6 +28,13 @@ function normPath(p) {
     parts.push(seg);
   }
   return '/' + parts.join('/');
+}
+/* Pseudo-filesystems and device trees are never valid backup sources,
+   destinations, or restore targets, however the path is spelled. */
+function isForbiddenSystemPath(p) {
+  const n = normPath(p);
+  if (!n) return true;
+  return ['/proc', '/sys', '/dev'].some(r => n === r || n.startsWith(r + '/'));
 }
 function isInside(child, parent) {
   const c = normPath(child), p = normPath(parent);
@@ -53,6 +61,10 @@ function globToRegExp(pattern) {
 }
 function compileExcludes(patterns) {
   const out = [];
+  // Cap is explicit: callers must surface truncated instead of silently
+  // dropping exclude rules beyond the limit.
+  out.truncated = Array.isArray(patterns) && patterns.length > MAX_EXCLUDES;
+  out.total = Array.isArray(patterns) ? patterns.length : 0;
   for (const raw of (Array.isArray(patterns) ? patterns : []).slice(0, MAX_EXCLUDES)) {
     const pat = cleanText(raw, MAX_PATTERN).replace(/^\/+|\/+$/g, '');
     if (!pat || pat.includes('..')) continue;
@@ -77,11 +89,18 @@ function validateProfile(input, takenIds) {
   const src = (input && typeof input === 'object') ? input : {};
   const name = cleanText(src.name, MAX_NAME);
   if (!name) errors.push('Profile name is required.');
+  if (typeof src.name === 'string' && src.name.trim().length > MAX_NAME)
+    errors.push(`Profile name is longer than ${MAX_NAME} characters; shorten it instead of truncating it silently.`);
+  if (Array.isArray(src.sources) && src.sources.length > MAX_SOURCES)
+    errors.push(`Too many source folders: ${src.sources.length} given, at most ${MAX_SOURCES} allowed. Extra sources are not silently dropped.`);
+  if (Array.isArray(src.excludes) && src.excludes.length > MAX_EXCLUDES)
+    errors.push(`Too many exclude patterns: ${src.excludes.length} given, at most ${MAX_EXCLUDES} allowed. Extra patterns are not silently dropped.`);
   const sources = [];
   for (const s of (Array.isArray(src.sources) ? src.sources : []).slice(0, MAX_SOURCES)) {
     const n = normPath(typeof s === 'string' ? s.trim() : '');
     if (!n) { errors.push(`Source is not a valid absolute path: ${cleanText(String(s), 120)}`); continue; }
     if (n === '/') { errors.push('Backing up the whole filesystem root is not allowed. Choose specific folders.'); continue; }
+    if (isForbiddenSystemPath(n)) { errors.push(`Source is a system pseudo-filesystem and cannot be backed up: ${n}`); continue; }
     if (!sources.includes(n)) sources.push(n);
   }
   if (!sources.length) errors.push('Add at least one source folder.');
@@ -92,6 +111,7 @@ function validateProfile(input, takenIds) {
   const destination = normPath(typeof src.destination === 'string' ? src.destination.trim() : '');
   if (!destination) errors.push('Destination must be a valid absolute path.');
   else if (destination === '/') errors.push('Destination cannot be the filesystem root.');
+  else if (isForbiddenSystemPath(destination)) errors.push('Destination cannot be inside /proc, /sys, or /dev.');
   else {
     for (const s of sources) {
       if (isInside(destination, s)) errors.push(`Destination is inside source ${s}; backups would copy themselves.`);
@@ -179,11 +199,15 @@ function safeRelPath(rel) {
   for (const seg of parts) if (!seg || seg === '.' || seg === '..') return null;
   return parts.join('/');
 }
-function sanitizeManifest(raw) {
+function sanitizeManifest(raw, limit = MAX_MANIFEST_FILES) {
   const errors = [];
-  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.files)) return { ok: false, errors: ['Manifest is missing its file list.'], files: [] };
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.files))
+    return { ok: false, errors: ['Manifest is missing its file list.'], files: [], truncated: false, totalFiles: 0 };
+  const truncated = raw.files.length > limit;
+  if (truncated)
+    errors.push(`Manifest lists ${raw.files.length} files, above the ${limit}-file safety cap; refusing to trust a truncated file list.`);
   const files = [], seen = new Set();
-  for (const f of raw.files.slice(0, 2_000_000)) {
+  for (const f of raw.files.slice(0, limit)) {
     if (!f || typeof f !== 'object') { errors.push('Manifest contains a non-object entry.'); continue; }
     const rel = safeRelPath(f.rel);
     if (!rel) { errors.push(`Unsafe path in manifest rejected: ${cleanText(String(f.rel), 120)}`); continue; }
@@ -194,7 +218,7 @@ function sanitizeManifest(raw) {
     if (size === null || !hash) { errors.push(`Manifest entry lacks a valid size or SHA-256 hash: ${rel}`); continue; }
     files.push({ rel, size, hash, mtimeMs: Number.isFinite(f.mtimeMs) ? f.mtimeMs : 0 });
   }
-  return { ok: errors.length === 0, errors, files };
+  return { ok: errors.length === 0, errors, files, truncated, totalFiles: raw.files.length };
 }
 
 /* Restore preview classification. existing: Map rel -> {size, hash?} */
@@ -235,8 +259,8 @@ function hasEntitlement(plan, feature) {
 }
 
 module.exports = {
-  MAX_NAME, DEFAULT_EXCLUDES, ID_RE, SNAPSHOT_RE, ENTITLEMENTS,
-  cleanText, slugId, normPath, isInside, globToRegExp, compileExcludes, isExcluded,
+  MAX_NAME, MAX_SOURCES, MAX_EXCLUDES, MAX_MANIFEST_FILES, DEFAULT_EXCLUDES, ID_RE, SNAPSHOT_RE, ENTITLEMENTS,
+  cleanText, slugId, normPath, isInside, isForbiddenSystemPath, globToRegExp, compileExcludes, isExcluded,
   validateProfile, nextDue, scheduleState, classify, safeRelPath, sanitizeManifest,
   classifyRestore, formatBytes, snapshotName, hasEntitlement,
 };
