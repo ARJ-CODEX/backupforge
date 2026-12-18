@@ -1,3 +1,22 @@
+# BackupForge 1.0.2
+
+Scrollability-fix release by A.R.J (2026-12-18). Native Linux desktop
+application: AppImage and .deb (x64), unsigned; verify downloads
+against SHA256SUMS.
+
+- The navigation drawer now scrolls vertically, so every menu item and the drawer footer stay reachable in short windows and at larger font sizes.
+- Found by the 2026-12-18 scrollability audit of all released apps and
+  re-tested after the fix.
+
+## Honest limitations
+
+- Builds are not code-signed (unsigned); the SHA-256 checksums are the
+  integrity check.
+- Not yet tested on a real Ubuntu desktop; verification was automated
+  tests plus packaged-build checks in the build environment.
+
+---
+
 # BackupForge 1.0.1
 
 Back-law release by A.R.J. Native Linux desktop application: AppImage and

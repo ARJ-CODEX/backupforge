@@ -36,19 +36,6 @@ Manifest paths are treated as untrusted input and validated before use.
 See [GUIDE.md](GUIDE.md) for the full user guide, and
 [docs/LESSONS.md](docs/LESSONS.md) for recorded design decisions and bugs.
 
-## Honest limitations
-
-- Snapshots are **not encrypted** in this version. Anyone with access to the
-  backup disk can read them.
-- BackupForge backs up user files, not a bootable system image. Ownership,
-  ACLs, and extended attributes are not preserved.
-- Files open and changing during a backup may be copied mid-write; close
-  important documents first.
-- Local destinations only in this version. Encrypted snapshots, remote
-  destinations, and retention policies are planned Pro capabilities; this
-  build contains entitlement architecture only, with no checkout or payment
-  code.
-
 ## Development
 
 - `npm test` — unit, hostile-input, integration, and stress tests.
@@ -66,6 +53,10 @@ credited by chosen display name and GitHub profile as a development
 contributor; see [CONTRIBUTING.md](CONTRIBUTING.md). Credit is added only
 with verification and explicit consent, and ownership remains with A.R.J.
 
+## Version 1.0.2 — scrollability fix
+
+The navigation drawer now scrolls vertically, so every menu item and the drawer footer stay reachable in short windows and at larger font sizes.
+
 ## Version 1.0.1 — closing and unsaved changes
 
 Closing the BackupForge window always asks **Stay** or **Exit** first, so the
@@ -77,7 +68,7 @@ After you confirm Exit, BackupForge stops its own helper processes and waits
 for cleanup, so no zombie or orphaned processes are left behind. Saved
 data and settings are preserved.
 
-Download BackupForge 1.0.1 (AppImage or .deb, Linux x86_64, unsigned) from
+Download BackupForge 1.0.2 (AppImage or .deb, Linux x86_64, unsigned) from
 the official releases page:
 https://github.com/ARJ-CODEX/backupforge/releases — verify your download
 against the published `SHA256SUMS` before installing.

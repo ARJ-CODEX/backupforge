@@ -96,7 +96,7 @@ BackupForge is owned and authored by A.R.J. A person who reports a verified bug 
 
 ## Platform notes
 
-BackupForge 1.0.1 is for Ubuntu/Linux x64, distributed as an AppImage and a .deb package. The AppImage needs FUSE or the --appimage-extract-and-run fallback on some systems. The .deb installs a desktop entry and icon through the system package manager. Builds are not code-signed; verify downloads against the published SHA-256 checksums.
+BackupForge 1.0.2 is for Ubuntu/Linux x64, distributed as an AppImage and a .deb package. The AppImage needs FUSE or the --appimage-extract-and-run fallback on some systems. The .deb installs a desktop entry and icon through the system package manager. Builds are not code-signed; verify downloads against the published SHA-256 checksums.
 
 ## Closing the app and unsaved changes
 

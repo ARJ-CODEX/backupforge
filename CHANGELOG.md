@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.2 — 2026-12-18
+
+- Scrollability fix (2026-12-18 scroll audit): the navigation drawer now scrolls vertically, so every menu item and the drawer footer stay reachable in short windows and at larger font sizes.
+- Unsigned Linux x86_64 AppImage and .deb; verify the SHA-256 checksums.
+
 ## 1.0.1
 
 - Back law: closing the BackupForge window now asks Stay / Exit first, with
