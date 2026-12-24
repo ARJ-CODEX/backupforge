@@ -21,15 +21,26 @@ let backupPreview = null;   // {profileId, token, summary}
 let restorePreview = null;  // {profileId, token, summary}
 let snapshotsCache = null;  // {profileId, snapshots, profileDir}
 let activeJob = null;       // {jobId, kind}
+/* Renderer operations in flight (preview, verify, save, timer, ...).
+   render() recreates buttons enabled, so without this a focus refresh
+   during an operation re-enabled its button (double-click then hit
+   the main-process busy refusal as a false error) and profile-save
+   interim edits were silently discarded when the editor closed. */
+const busyOps = new Set();
 let lastResult = null;
 let profileFormInitial = null;
+/* Unsaved restore snapshot/target per profile id ({snap, target}; null
+   means "no draft, use the preview/default"). Synced from the DOM on
+   every render so typed input survives rerenders and navigation. */
+const restoreDrafts = {};
+const PF_IDS = ['pfName', 'pfSources', 'pfDest', 'pfExcludes', 'pfFreq',
+  'pfTime', 'pfWeekday', 'pfKeep', 'pfVerify'];
 function profileFormValues() {
   const g = id => {
     const e = document.getElementById(id);
     return e ? (e.type === 'checkbox' ? e.checked : e.value) : null;
   };
-  return JSON.stringify(['pfName', 'pfSources', 'pfDest', 'pfExcludes', 'pfFreq',
-    'pfTime', 'pfWeekday', 'pfKeep', 'pfVerify'].map(g));
+  return JSON.stringify(PF_IDS.map(g));
 }
 function profileDirty() {
   return editingProfile !== null && profileFormInitial !== null &&
@@ -69,7 +80,13 @@ async function call(promise) {
   if (!r || r.ok !== true) throw new Error((r && r.error) || 'Something went wrong.');
   return r.data;
 }
+let modalOpen = false;
 function confirmModal({ title, bodyHtml, confirmLabel, danger }) {
+  /* A second confirm while one is open (double-click) must not overwrite
+     the first modal and leak its promise; refuse it as a cancel. */
+  if (modalOpen) return Promise.resolve(false);
+  modalOpen = true;
+  const previouslyFocused = document.activeElement;
   return new Promise(resolve => {
     const root = $('#modalRoot');
     root.innerHTML = `<div class="modal-back"><div class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}">
@@ -78,10 +95,32 @@ function confirmModal({ title, bodyHtml, confirmLabel, danger }) {
         <button class="btn ghost" data-act="cancel">Cancel</button>
         <button class="btn ${danger ? 'danger' : ''}" data-act="ok">${esc(confirmLabel)}</button>
       </div></div></div>`;
-    const done = v => { root.innerHTML = ''; resolve(v); };
+    let settled = false;
+    const onKey = e => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
+      else if (e.key === 'Tab') {
+        // Keep keyboard focus inside the modal while it is open.
+        const btns = [...root.querySelectorAll('button')];
+        if (!btns.length) return;
+        const idx = btns.indexOf(document.activeElement);
+        e.preventDefault();
+        btns[(idx + (e.shiftKey ? -1 : 1) + btns.length) % btns.length].focus();
+      }
+    };
+    const done = v => {
+      if (settled) return; settled = true;
+      modalOpen = false;
+      document.removeEventListener('keydown', onKey, true);
+      root.innerHTML = '';
+      if (previouslyFocused && document.contains(previouslyFocused)) {
+        try { previouslyFocused.focus({ preventScroll: true }); } catch { /* not focusable */ }
+      }
+      resolve(v);
+    };
     root.querySelector('[data-act=cancel]').addEventListener('click', () => done(false));
     root.querySelector('[data-act=ok]').addEventListener('click', () => done(true));
     root.querySelector('.modal-back').addEventListener('click', e => { if (e.target === e.currentTarget) done(false); });
+    document.addEventListener('keydown', onKey, true);
     root.querySelector('[data-act=cancel]').focus();
   });
 }
@@ -142,42 +181,43 @@ function profileForm(p) {
   const isNew = !p;
   const v = p || { name: '', sources: [], destination: '', excludes: ['.cache', 'node_modules', '.Trash', '*.tmp', '*.part'],
     schedule: { frequency: 'manual', time: '20:00', weekday: 0 }, keepSnapshots: 10, verifyAfterBackup: true };
+  const dis = busyOps.has('profileSave') ? 'disabled' : '';
   return `<div class="card"><h2>${isNew ? 'New profile' : `Edit profile: ${esc(v.name)}`}</h2>
     <label class="field"><span>Profile name</span>
-      <input type="text" id="pfName" maxlength="80" value="${esc(v.name)}" placeholder="For example: Documents and Pictures"></label>
+      <input type="text" id="pfName" maxlength="80" ${dis} value="${esc(v.name)}" placeholder="For example: Documents and Pictures"></label>
     <label class="field"><span>Source folders (one absolute path per line)</span>
-      <textarea id="pfSources" placeholder="/home/you/Documents">${esc(v.sources.join('\n'))}</textarea></label>
+      <textarea id="pfSources" ${dis} placeholder="/home/you/Documents">${esc(v.sources.join('\n'))}</textarea></label>
     <div class="row">
-      <button class="btn ghost" id="pfAddSource">Add source folder…</button>
-      ${state.suggestions.map(s => `<button class="btn ghost" data-suggest="${esc(s)}">Add ${esc(s.split('/').pop())}</button>`).join('')}
+      <button class="btn ghost" id="pfAddSource" ${dis}>Add source folder…</button>
+      ${state.suggestions.map(s => `<button class="btn ghost" data-suggest="${esc(s)}" ${dis}>Add ${esc(s.split('/').pop())}</button>`).join('')}
     </div>
     <label class="field"><span>Destination folder (snapshots are stored here)</span>
-      <input type="text" id="pfDest" value="${esc(v.destination)}" placeholder="/media/you/BackupDisk"></label>
-    <div class="row"><button class="btn ghost" id="pfPickDest">Choose destination…</button></div>
+      <input type="text" id="pfDest" ${dis} value="${esc(v.destination)}" placeholder="/media/you/BackupDisk"></label>
+    <div class="row"><button class="btn ghost" id="pfPickDest" ${dis}>Choose destination…</button></div>
     <label class="field"><span>Exclude rules (one pattern per line)</span>
-      <textarea id="pfExcludes">${esc(v.excludes.join('\n'))}</textarea></label>
+      <textarea id="pfExcludes" ${dis}>${esc(v.excludes.join('\n'))}</textarea></label>
     <p class="muted small">A pattern without a slash matches any file or folder name (<code>node_modules</code>, <code>*.tmp</code>).
     A pattern with a slash matches the path inside the source (<code>build/**</code>, <code>docs/*.md</code>).</p>
     <div class="grid">
       <label class="field"><span>Schedule</span>
-        <select id="pfFreq">
+        <select id="pfFreq" ${dis}>
           <option value="manual" ${v.schedule.frequency === 'manual' ? 'selected' : ''}>Manual only</option>
           <option value="daily" ${v.schedule.frequency === 'daily' ? 'selected' : ''}>Daily</option>
           <option value="weekly" ${v.schedule.frequency === 'weekly' ? 'selected' : ''}>Weekly</option>
         </select></label>
-      <label class="field"><span>Time</span><input type="time" id="pfTime" value="${esc(v.schedule.time)}"></label>
+      <label class="field"><span>Time</span><input type="time" id="pfTime" ${dis} value="${esc(v.schedule.time)}"></label>
       <label class="field"><span>Weekday (weekly)</span>
-        <select id="pfWeekday">${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+        <select id="pfWeekday" ${dis}>${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
           .map((d, i) => `<option value="${i}" ${v.schedule.weekday === i ? 'selected' : ''}>${d}</option>`).join('')}</select></label>
       <label class="field"><span>Snapshots to keep (guidance)</span>
-        <input type="text" id="pfKeep" inputmode="numeric" value="${esc(v.keepSnapshots)}"></label>
+        <input type="text" id="pfKeep" inputmode="numeric" ${dis} value="${esc(v.keepSnapshots)}"></label>
     </div>
     <label class="switch-row"><span>Verify hashes after every backup (recommended)</span>
-      <input type="checkbox" id="pfVerify" ${v.verifyAfterBackup ? 'checked' : ''}></label>
+      <input type="checkbox" id="pfVerify" ${dis} ${v.verifyAfterBackup ? 'checked' : ''}></label>
     <p class="muted small">Keeping guidance never deletes anything automatically. Pruning always asks you first and lists the snapshots.</p>
     <div class="row mt14">
-      <button class="btn" id="pfSave">${isNew ? 'Create profile' : 'Save changes'}</button>
-      <button class="btn ghost" id="pfCancel">Back</button>
+      <button class="btn" id="pfSave" ${dis}>${isNew ? 'Create profile' : 'Save changes'}</button>
+      <button class="btn ghost" id="pfCancel" ${dis}>Back</button>
     </div></div>`;
 }
 function viewProfiles() {
@@ -224,8 +264,8 @@ function viewBackup() {
       <label class="field"><span>Profile</span>
         <select id="backupProfile">${profileOptions(p.id)}</select></label>
       <p class="muted small">Sources: ${p.sources.map(esc).join(' · ')}<br>Destination: ${esc(p.destination)}</p>
-      <div class="row"><button class="btn" id="planBackup" ${activeJob ? 'disabled' : ''}>Preview backup (dry run)</button></div>
-      <p class="muted small">The preview hashes changed files and classifies everything before a single byte is written. Previews expire after 15 minutes.</p>
+      <div class="row"><button class="btn" id="planBackup" ${activeJob || busyOps.has('planBackup') ? 'disabled' : ''}>Preview backup (dry run)</button></div>
+      <p class="muted small">The preview hashes every source file and classifies everything before a single byte is written. Previews expire after 15 minutes.</p>
     </div>
     ${jobCard()}${resultCard()}
     ${pv ? `<div class="card"><h2>Preview ${pv.previousSnapshot ? `(incremental from ${esc(pv.previousSnapshot)})` : '(first snapshot)'}</h2>
@@ -244,8 +284,8 @@ function viewBackup() {
       <h3>Removed since last snapshot (kept in older snapshots)</h3>${fileList(pv.removed.map(rel => ({ rel })), 'Nothing removed.', pv.removedTruncated, pv.removedCount, pv.sampleLimit)}
       <h3>Skipped (${pv.skippedCount})</h3>${fileList(pv.skipped, 'Nothing skipped.', pv.skippedTruncated, pv.skippedCount, pv.sampleLimit)}
       <div class="row mt16">
-        <button class="btn" id="runBackup" ${activeJob ? 'disabled' : ''}>Run backup exactly as previewed</button>
-        <button class="btn ghost" id="discardPreview">Discard preview</button>
+        <button class="btn" id="runBackup" ${activeJob || busyOps.has('runBackup') ? 'disabled' : ''}>Run backup exactly as previewed</button>
+        <button class="btn ghost" id="discardPreview" ${busyOps.has('runBackup') ? 'disabled' : ''}>Discard preview</button>
       </div></div>` : ''}
   </div>`;
 }
@@ -259,9 +299,11 @@ function viewSnapshots() {
   return `<div class="view">
     <div class="card"><h2>Snapshots</h2>
       <label class="field"><span>Profile</span><select id="snapProfile">${profileOptions(p.id)}</select></label>
-      <div class="row"><button class="btn" id="loadSnaps">Load snapshots</button>
+      <div class="row"><button class="btn" id="loadSnaps" ${busyOps.has('loadSnaps') ? 'disabled' : ''}>Load snapshots</button>
       <button class="btn ghost" data-openfolder="${esc(p.id)}">Open snapshot folder</button></div>
       ${snapshotsCache && snapshotsCache.profileId === p.id ? `<p class="muted small">Stored in ${esc(snapshotsCache.profileDir)}</p>` : ''}
+      ${snapshotsCache && snapshotsCache.profileId === p.id && snapshotsCache.partials && snapshotsCache.partials.length
+        ? `<div class="notice danger">${snapshotsCache.partials.length} incomplete partial snapshot folder${snapshotsCache.partials.length === 1 ? '' : 's'} from an interrupted run ${snapshotsCache.partials.length === 1 ? 'is' : 'are'} kept in the snapshot folder (${snapshotsCache.partials.map(x => esc(x.name)).join(', ')}). They are not usable snapshots and still use disk space. BackupForge never deletes them automatically; delete them manually in your file manager when you are sure no backup is running.</div>` : ''}
     </div>
     ${jobCard()}${resultCard()}
     ${snaps ? (snaps.length ? `<div class="card"><h2>${snaps.length} snapshot${snaps.length === 1 ? '' : 's'}</h2>
@@ -274,20 +316,20 @@ function viewSnapshots() {
             ${s.verifiedAt ? '<span class="chip gold">Verified at backup</span>' : ''}
             ${s.manifestTruncated ? `<span class="chip bad">Manifest truncated (${s.manifestTotalFiles} files listed)</span>` : ''}</td>
         <td><div class="row">
-          <button class="btn ghost" data-verify="${esc(s.name)}">Verify</button>
+          <button class="btn ghost" data-verify="${esc(s.name)}" ${busyOps.has('verify:' + s.name) ? 'disabled' : ''}>Verify</button>
           <button class="btn" data-restore="${esc(s.name)}">Restore…</button>
         </div></td></tr>`).join('')}</table>
       <div class="row mt16">
-        <button class="btn danger" id="pruneBtn">Delete selected snapshots…</button>
+        <button class="btn danger" id="pruneBtn" ${busyOps.has('prune') ? 'disabled' : ''}>Delete selected snapshots…</button>
       </div>
       <p class="muted small">Deletion always asks for confirmation and lists the snapshots. Nothing is pruned automatically.
       Guidance for this profile: keep about ${esc(p.keepSnapshots)} snapshots.</p></div>`
       : '<div class="card empty"><div class="big">No snapshots yet</div><p>Run a backup from the Backup view.</p></div>') : ''}
     <div class="card" id="restoreCard"><h2>Restore</h2>
-      <label class="field"><span>Snapshot name</span><input type="text" id="restoreSnap" value="${esc(rp ? rp.snapshot : (snaps && snaps[0] ? snaps[0].name : ''))}" placeholder="2026-12-16_200000"></label>
-      <label class="field"><span>Target folder</span><input type="text" id="restoreTarget" value="${esc(rp ? rp.target : '')}" placeholder="/home/you/RestoredFiles"></label>
-      <div class="row"><button class="btn ghost" id="pickTarget">Choose target…</button>
-      <button class="btn" id="planRestore" ${activeJob ? 'disabled' : ''}>Preview restore (dry run)</button></div>
+      <label class="field"><span>Snapshot name</span><input type="text" id="restoreSnap" ${busyOps.has('planRestore') || busyOps.has('runRestore') ? 'disabled' : ''} value="${esc(restoreDrafts[p.id] && restoreDrafts[p.id].snap != null ? restoreDrafts[p.id].snap : (rp ? rp.snapshot : (snaps && snaps[0] ? snaps[0].name : '')))}" placeholder="2026-12-16_200000"></label>
+      <label class="field"><span>Target folder</span><input type="text" id="restoreTarget" ${busyOps.has('planRestore') || busyOps.has('runRestore') ? 'disabled' : ''} value="${esc(restoreDrafts[p.id] && restoreDrafts[p.id].target != null ? restoreDrafts[p.id].target : (rp ? rp.target : ''))}" placeholder="/home/you/RestoredFiles"></label>
+      <div class="row"><button class="btn ghost" id="pickTarget" ${busyOps.has('planRestore') || busyOps.has('runRestore') ? 'disabled' : ''}>Choose target…</button>
+      <button class="btn" id="planRestore" ${activeJob || busyOps.has('planRestore') ? 'disabled' : ''}>Preview restore (dry run)</button></div>
       <p class="muted small">Restore never deletes files in the target. Overwrites are listed in the preview and need your confirmation.</p>
       ${rp ? `<h3>Restore preview: ${esc(rp.snapshot)} → ${esc(rp.target)}</h3>
         <div class="grid">
@@ -296,12 +338,12 @@ function viewSnapshots() {
           <div><div class="stat">${rp.identicalCount}</div><p class="muted">Already identical</p></div>
         </div>
         <p>To write: <strong>${esc(fmtBytes(rp.bytesToWrite))}</strong>.</p>
-        ${rp.blocked.length ? `<div class="notice danger">Blocked (${rp.blockedCount != null ? rp.blockedCount : rp.blocked.length}; symbolic link or non-file at destination, will not be touched): ${rp.blocked.map(esc).join(', ')}${rp.blockedTruncated ? ` … showing ${rp.blocked.length} of ${rp.blockedCount} (list capped at ${rp.sampleLimit || 200})` : ''}</div>` : ''}
+        ${rp.blocked.length ? `<div class="notice danger">Blocked (${rp.blockedCount != null ? rp.blockedCount : rp.blocked.length}; symbolic link, non-file, or unreadable file at or above the destination, will not be touched): ${rp.blocked.map(esc).join(', ')}${rp.blockedTruncated ? ` … showing ${rp.blocked.length} of ${rp.blockedCount} (list capped at ${rp.sampleLimit || 200})` : ''}</div>` : ''}
         <h3>Files to create</h3>${fileList(rp.create, 'No new files.', rp.createTruncated, rp.createCount, rp.sampleLimit)}
         <h3>Files to overwrite</h3>${fileList(rp.overwrite, 'Nothing will be overwritten.', rp.overwriteTruncated, rp.overwriteCount, rp.sampleLimit)}
         <div class="row mt16">
-          <button class="btn danger" id="runRestore" ${activeJob ? 'disabled' : ''}>Restore exactly as previewed…</button>
-          <button class="btn ghost" id="discardRestore">Discard preview</button>
+          <button class="btn danger" id="runRestore" ${activeJob || busyOps.has('runRestore') ? 'disabled' : ''}>Restore exactly as previewed…</button>
+          <button class="btn ghost" id="discardRestore" ${busyOps.has('runRestore') ? 'disabled' : ''}>Discard preview</button>
         </div>` : ''}
     </div>
   </div>`;
@@ -319,8 +361,8 @@ function viewSchedule() {
       <span class="chip">Last backup: ${esc(fmtDate(p.lastRunAt))}</span></div>
       <p class="muted small" id="timer-${esc(p.id)}">Timer status: checking…</p>
       <div class="row">
-        <button class="btn" data-timer-install="${esc(p.id)}" ${p.schedule.frequency === 'manual' ? 'disabled' : ''}>Install schedule timer</button>
-        <button class="btn ghost" data-timer-remove="${esc(p.id)}">Remove timer</button>
+        <button class="btn" data-timer-install="${esc(p.id)}" ${p.schedule.frequency === 'manual' || busyOps.has('timer:' + p.id) ? 'disabled' : ''}>Install schedule timer</button>
+        <button class="btn ghost" data-timer-remove="${esc(p.id)}" ${busyOps.has('timer:' + p.id) ? 'disabled' : ''}>Remove timer</button>
         <button class="btn ghost" data-edit="${esc(p.id)}">Edit schedule</button>
       </div>
       ${p.schedule.frequency === 'manual' ? '<p class="muted small">Set a daily or weekly schedule in the profile editor to enable the timer.</p>' : ''}
@@ -372,7 +414,176 @@ function viewSettings() {
 const RENDER = { overview: viewOverview, profiles: viewProfiles, backup: viewBackup,
   snapshots: viewSnapshots, schedule: viewSchedule, guide: viewGuide, pro: viewPro, settings: viewSettings };
 
+/* ---- dirty-form preservation across rerenders ----
+   render() replaces #content wholesale, so any rerender that is not a
+   deliberate navigation (focus/visibility refresh after a scheduled
+   run is adopted from disk, snapshot load, verify/prune completion,
+   a failed preview, job completion) used to wipe unsaved input and
+   focus: the restore target/snapshot, prune selections, and — when
+   typing started while refresh() was awaiting state — the profile
+   editor too. Guarding only profileDirty() before the refresh left
+   the restore form unprotected and raced with typing during the
+   await. Instead, render() itself captures every field the user has
+   changed since the last render (dirty vs the rendered baseline, so
+   clean fields still show fresh external state), plus focus and text
+   selection, and restores them into the new DOM. Capture only applies
+   within the same render context (same view + same edited/selected
+   profile): switching profile or navigating deliberately starts from
+   that context's own state, so a prune selection or profile draft can
+   never bleed into another profile. The restore draft is additionally
+   kept per profile (restoreDrafts) so it survives navigation. */
+let lastRenderKey = null;
+let lastRenderProfile = null;
+let renderedFieldBaseline = new Map();
+function renderKey() {
+  return [view, view === 'profiles' ? editingProfile
+    : (view === 'snapshots' || view === 'backup') ? selectedProfile : ''].join('|');
+}
+function fieldKey(el) {
+  if (el.id) return `#${el.id}`;
+  if (el.classList && el.classList.contains('pruneBox')) return `prune:${el.value}`;
+  return null;
+}
+function fieldValue(el) {
+  return el.type === 'checkbox' || el.type === 'radio' ? el.checked : el.value;
+}
+function contentFields() {
+  const c = $('#content');
+  return c ? [...c.querySelectorAll('input,textarea,select')] : [];
+}
+function snapshotFieldBaseline() {
+  const m = new Map();
+  for (const el of contentFields()) {
+    const k = fieldKey(el);
+    if (k) m.set(k, fieldValue(el));
+  }
+  return m;
+}
+/* Record typed restore input under the profile the current DOM belongs
+   to (lastRenderProfile, not selectedProfile: a profile switch updates
+   selectedProfile before render() runs). Only fields changed since the
+   last render become draft, so a clean snapshot field still picks up
+   the newest-snapshot default after snapshots load. */
+function syncRestoreDraft() {
+  const snap = document.getElementById('restoreSnap');
+  const target = document.getElementById('restoreTarget');
+  if ((!snap && !target) || !lastRenderProfile) return;
+  const draft = restoreDrafts[lastRenderProfile] ||
+    (restoreDrafts[lastRenderProfile] = { snap: null, target: null });
+  for (const [el, prop] of [[snap, 'snap'], [target, 'target']]) {
+    if (!el) continue;
+    const base = renderedFieldBaseline.get(`#${el.id}`);
+    if (base === undefined || el.value !== base) draft[prop] = el.value;
+  }
+}
+function elementDescriptor(el) {
+  if (el.id) return { id: el.id };
+  for (const attr of ['data-verify', 'data-restore', 'data-edit', 'data-backup',
+    'data-snaps', 'data-openfolder', 'data-delprofile', 'data-suggest',
+    'data-timer-install', 'data-timer-remove', 'data-go']) {
+    const v = el.getAttribute && el.getAttribute(attr);
+    if (v !== null && v !== undefined) return { attr, value: v };
+  }
+  if (el.classList && el.classList.contains('pruneBox')) return { prune: el.value };
+  return null;
+}
+let pendingFocusRestore = null;
+function captureFormState(sameContext) {
+  const fields = new Map();
+  /* Scroll positions are part of the user's place: replacing #content
+     otherwise jumps a long form/list back to the top on an external
+     refresh, leaving the restored focus off-screen. Deliberate
+     navigation (go) scrolls to the top after render and wins. */
+  const scrollY = sameContext ? window.scrollY : null;
+  const fieldScrolls = new Map();
+  const listScrolls = sameContext
+    ? [...$('#content').querySelectorAll('.filelist')].map(el => el.scrollTop) : [];
+  for (const el of sameContext ? contentFields() : []) {
+    const sk = fieldKey(el);
+    if (sk && el.scrollTop) fieldScrolls.set(sk, el.scrollTop);
+    /* State-backed and saved immediately on change; never preserved
+       over fresh state. */
+    if (el.id === 'settingsMotion') continue;
+    const key = fieldKey(el);
+    if (!key) continue;
+    const value = fieldValue(el);
+    const base = renderedFieldBaseline.get(key);
+    if (base !== undefined && base === value) continue; // clean: fresh state wins
+    fields.set(key, { value, scrollTop: el.scrollTop || 0 });
+  }
+  let focus = null;
+  const a = document.activeElement;
+  const content = $('#content');
+  if (a && content && content.contains(a)) {
+    focus = elementDescriptor(a);
+    if (focus) {
+      try { focus.selStart = a.selectionStart; focus.selEnd = a.selectionEnd; }
+      catch { /* selects/checkboxes/time inputs have no text selection */ }
+    }
+  } else if (a && a.dataset && a.dataset.view) {
+    focus = { attr: 'data-view', value: a.dataset.view, inNav: true };
+  }
+  /* Async handlers disable their button while working, which drops
+     focus to <body> before the completion rerender; fall back to the
+     focus remembered when the button was disabled. If the user moved
+     focus somewhere real in the meantime, that wins above. */
+  if (!focus && pendingFocusRestore) focus = pendingFocusRestore;
+  return { fields, focus, scrollY, fieldScrolls, listScrolls };
+}
+function disableWithFocusMemory(btn) {
+  pendingFocusRestore = elementDescriptor(btn);
+  btn.disabled = true;
+}
+function restoreFormState(cap) {
+  for (const el of contentFields()) {
+    const key = fieldKey(el);
+    if (!key || !cap.fields.has(key)) continue;
+    const { value, scrollTop } = cap.fields.get(key);
+    if (el.type === 'checkbox' || el.type === 'radio') el.checked = !!value;
+    else if (el.tagName === 'SELECT') {
+      if ([...el.options].some(o => o.value === value)) el.value = value;
+    } else el.value = value;
+    if (scrollTop) el.scrollTop = scrollTop;
+  }
+  for (const el of contentFields()) {
+    const key = fieldKey(el);
+    if (key && cap.fieldScrolls && cap.fieldScrolls.has(key))
+      el.scrollTop = cap.fieldScrolls.get(key);
+  }
+  if (cap.listScrolls) [...$('#content').querySelectorAll('.filelist')]
+    .forEach((el, i) => { if (cap.listScrolls[i]) el.scrollTop = cap.listScrolls[i]; });
+  if (cap.scrollY != null) window.scrollTo(0, cap.scrollY);
+  const desc = cap.focus;
+  if (!desc) return;
+  let target = null;
+  if (desc.id) target = document.getElementById(desc.id);
+  else {
+    const scope = desc.inNav ? $('#nav') : $('#content');
+    if (scope) target = [...scope.querySelectorAll('*')].find(el =>
+      desc.prune !== undefined
+        ? el.classList && el.classList.contains('pruneBox') && el.value === desc.prune
+        : el.getAttribute && el.getAttribute(desc.attr) === desc.value) || null;
+  }
+  if (!target) { pendingFocusRestore = null; return; }
+  if (target.disabled) { pendingFocusRestore = desc; return; } // still working; retry next render
+  pendingFocusRestore = null;
+  try { target.focus({ preventScroll: true }); } catch { target.focus(); }
+  if (desc.selStart != null && target.setSelectionRange) {
+    const len = String(target.value || '').length;
+    try {
+      target.setSelectionRange(Math.min(desc.selStart, len),
+        Math.min(desc.selEnd != null ? desc.selEnd : desc.selStart, len));
+    } catch { /* not a text-selectable control */ }
+  }
+}
 function render() {
+  syncRestoreDraft();
+  const key = renderKey();
+  /* Fields only within the same context; focus is restored whenever
+     the focused control still exists (e.g. the profile select after
+     switching profile), and deliberate navigation overrides it. */
+  const cap = captureFormState(key === lastRenderKey);
+  const prevInitial = profileFormInitial;
   const meta = VIEWS.find(v => v[0] === view);
   $('#viewTitle').textContent = meta[1];
   $('#viewSub').textContent = meta[2];
@@ -380,9 +591,29 @@ function render() {
     `<button data-view="${id}" class="${id === view ? 'active' : ''}" aria-current="${id === view}"><span class="dot"></span>${esc(label)}</button>`).join('');
   $('#content').innerHTML = RENDER[view]();
   bind();
+  const newBaseline = snapshotFieldBaseline();
+  if (cap) {
+    restoreFormState(cap);
+    /* bind() re-baselines profileFormInitial from the freshly rendered
+       (saved) values; restoring dirty fields on top of that would make
+       profileDirty() read clean and drop the discard/exit warnings.
+       Keep the original initial for preserved fields and the fresh
+       rendered value for clean fields that legitimately updated. */
+    if (prevInitial !== null && document.getElementById('pfName')) {
+      try {
+        const prev = JSON.parse(prevInitial);
+        profileFormInitial = JSON.stringify(PF_IDS.map((id, i) =>
+          cap.fields.has(`#${id}`) ? prev[i] : newBaseline.get(`#${id}`)));
+      } catch { profileFormInitial = prevInitial; }
+    }
+  }
+  renderedFieldBaseline = newBaseline;
+  lastRenderKey = key;
+  lastRenderProfile = selectedProfile;
   if (view === 'schedule') refreshTimerStatus();
 }
 async function go(next) {
+  if (busyOps.has('profileSave')) { toast('Saving the profile…'); return false; }
   if (editingProfile !== null && !(await confirmDiscardProfile())) return false;
   view = next;
   closeDrawer();
@@ -397,12 +628,16 @@ function closeDrawer() {
   $('#menuBtn').setAttribute('aria-expanded', 'false');
 }
 async function refresh() {
-  const keepForm = profileDirty();
   state = await call(api.state());
   if (!selectedProfile && state.profiles.length) selectedProfile = state.profiles[0].id;
   document.body.classList.toggle('reduce-motion', !!state.settings.reduceMotion);
   $('#reduceMotion').checked = !!state.settings.reduceMotion;
-  if (!keepForm) render();
+  /* Always render so adopted scheduled-run state shows immediately;
+     render() preserves dirty fields/focus captured at render time
+     (checking profileDirty() before the await raced with typing that
+     started while state was loading, and never covered the restore
+     form at all). */
+  render();
 }
 async function refreshTimerStatus() {
   for (const p of state.profiles) {
@@ -484,6 +719,7 @@ function bind() {
   });
   const pfSave = $('#pfSave');
   if (pfSave) pfSave.addEventListener('click', async () => {
+    if (busyOps.has('profileSave')) return;
     const profile = {
       id: editingProfile && editingProfile !== 'new' ? editingProfile : undefined,
       name: $('#pfName').value,
@@ -491,65 +727,90 @@ function bind() {
       destination: $('#pfDest').value.trim(),
       excludes: $('#pfExcludes').value.split('\n').map(s => s.trim()).filter(Boolean),
       schedule: { frequency: $('#pfFreq').value, time: $('#pfTime').value || '20:00', weekday: Number($('#pfWeekday').value) },
-      keepSnapshots: Number($('#pfKeep').value) || 10,
+      keepSnapshots: Number($('#pfKeep').value),
       verifyAfterBackup: $('#pfVerify').checked,
     };
+    busyOps.add('profileSave');
+    disableWithFocusMemory(pfSave);
+    render(); // fields render disabled: interim edits cannot be lost
     try {
       const saved = await call(api.saveProfile(profile));
       selectedProfile = saved.id;
       editingProfile = null; profileFormInitial = null;
       backupPreview = restorePreview = snapshotsCache = null;
-      toast(`Profile saved: ${saved.name}`);
+      toast(saved.timerSync
+        ? `Profile saved: ${saved.name}. ${saved.timerSync.ok
+          ? (saved.timerSync.action === 'install'
+            ? 'Schedule timer updated to the new time.'
+            : 'Schedule timer removed (Manual only).')
+          : `Warning: ${saved.timerSync.message}`}`
+        : `Profile saved: ${saved.name}`);
       await refresh();
     } catch (e) { toast(e.message); }
+    finally { busyOps.delete('profileSave'); render(); }
   });
 
   const backupSel = $('#backupProfile');
   if (backupSel) backupSel.addEventListener('change', () => { selectedProfile = backupSel.value; backupPreview = null; render(); });
   const planBtn = $('#planBackup');
   if (planBtn) planBtn.addEventListener('click', async () => {
-    planBtn.disabled = true; planBtn.textContent = 'Scanning and hashing…';
+    if (busyOps.has('planBackup')) return;
+    busyOps.add('planBackup');
+    disableWithFocusMemory(planBtn); planBtn.textContent = 'Scanning and hashing…';
     try {
       const r = await call(api.planBackup(selectedProfile));
       backupPreview = { profileId: selectedProfile, token: r.token, summary: r.summary };
       lastResult = null;
-      render();
-    } catch (e) { toast(e.message); render(); }
+    } catch (e) { toast(e.message); }
+    finally { busyOps.delete('planBackup'); render(); }
   });
   const discard = $('#discardPreview');
   if (discard) discard.addEventListener('click', () => { backupPreview = null; render(); });
   const runBtn = $('#runBackup');
   if (runBtn) runBtn.addEventListener('click', async () => {
+    if (busyOps.has('runBackup') || !backupPreview) return;
+    busyOps.add('runBackup');
+    disableWithFocusMemory(runBtn);
     try {
       const r = await call(api.runBackup(selectedProfile, backupPreview.token));
       activeJob = { jobId: r.jobId, kind: 'backup' };
       backupPreview = null; lastResult = null;
-      render();
-    } catch (e) { toast(e.message); backupPreview = null; render(); }
+    } catch (e) { toast(e.message); backupPreview = null; }
+    finally { busyOps.delete('runBackup'); render(); }
   });
 
   const snapSel = $('#snapProfile');
   if (snapSel) snapSel.addEventListener('change', () => { selectedProfile = snapSel.value; snapshotsCache = null; restorePreview = null; render(); });
   const loadBtn = $('#loadSnaps');
   if (loadBtn) loadBtn.addEventListener('click', async () => {
-    loadBtn.disabled = true; loadBtn.textContent = 'Loading…';
-    try { await loadSnapshots(selectedProfile); render(); }
-    catch (e) { toast(e.message); render(); }
+    if (busyOps.has('loadSnaps')) return;
+    busyOps.add('loadSnaps');
+    disableWithFocusMemory(loadBtn); loadBtn.textContent = 'Loading…';
+    try { await loadSnapshots(selectedProfile); }
+    catch (e) { toast(e.message); }
+    finally { busyOps.delete('loadSnaps'); render(); }
   });
   document.querySelectorAll('[data-verify]').forEach(b =>
     b.addEventListener('click', async () => {
-      b.disabled = true; b.textContent = 'Verifying…';
+      const busyKey = 'verify:' + b.dataset.verify;
+      if (busyOps.has(busyKey)) return;
+      busyOps.add(busyKey);
+      disableWithFocusMemory(b); b.textContent = 'Verifying…';
       try {
         const r = await call(api.verify(selectedProfile, b.dataset.verify));
         lastResult = r.ok
           ? { ok: true, text: `Snapshot ${b.dataset.verify} verified: all ${r.checked} file hashes match the manifest.` }
           : { ok: false, text: `Snapshot ${b.dataset.verify} has problems: ${r.mismatches.length} mismatched, ${r.missing.length} missing. ${(r.mismatches.concat(r.missing)).slice(0, 8).join(', ')}${r.mismatches.length + r.missing.length > 8 ? ` … and ${r.mismatches.length + r.missing.length - 8} more (list truncated)` : ''}` };
         await refresh();
-      } catch (e) { toast(e.message); render(); }
+      } catch (e) { toast(e.message); }
+      finally { busyOps.delete(busyKey); render(); }
     }));
   document.querySelectorAll('[data-restore]').forEach(b =>
     b.addEventListener('click', () => {
       $('#restoreSnap').value = b.dataset.restore;
+      if (restorePreview && restorePreview.summary.snapshot !== b.dataset.restore) {
+        restorePreview = null; render();
+      }
       $('#restoreCard').scrollIntoView({ behavior: document.body.classList.contains('reduce-motion') ? 'auto' : 'smooth' });
       $('#restoreTarget').focus();
     }));
@@ -563,28 +824,51 @@ function bind() {
         <ul>${chosen.map(c => `<li><code>${esc(c)}</code></li>`).join('')}</ul>`,
       confirmLabel: `Delete ${chosen.length} snapshot${chosen.length === 1 ? '' : 's'}`, danger: true,
     });
-    if (!ok) return;
+    if (!ok || busyOps.has('prune')) return;
+    busyOps.add('prune');
+    disableWithFocusMemory(pruneBtn);
     try {
       const r = await call(api.prune(selectedProfile, chosen, true));
       toast(`Deleted: ${r.removed.join(', ') || 'none'}${r.refused.length ? `. Refused: ${r.refused.join(', ')}` : ''}`);
       await loadSnapshots(selectedProfile);
       await refresh();
     } catch (e) { toast(e.message); }
+    finally { busyOps.delete('prune'); render(); }
   });
   const pickTarget = $('#pickTarget');
   if (pickTarget) pickTarget.addEventListener('click', async () => {
     const r = await call(api.pickFolder('Choose the restore target folder')).catch(() => ({ path: null }));
-    if (r.path) $('#restoreTarget').value = r.path;
+    if (r.path) {
+      $('#restoreTarget').value = r.path;
+      if (restorePreview && restorePreview.summary.target !== r.path) {
+        restorePreview = null; render();
+      }
+    }
   });
+  for (const id of ['restoreSnap', 'restoreTarget']) {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', () => {
+      if (!restorePreview) return;
+      const s = restorePreview.summary;
+      if ($('#restoreSnap').value.trim() !== s.snapshot ||
+          $('#restoreTarget').value.trim() !== s.target) {
+        restorePreview = null;
+        render(); // dirty capture keeps the typed value, focus, selection
+      }
+    });
+  }
   const planRestoreBtn = $('#planRestore');
   if (planRestoreBtn) planRestoreBtn.addEventListener('click', async () => {
-    planRestoreBtn.disabled = true; planRestoreBtn.textContent = 'Comparing…';
+    if (busyOps.has('planRestore')) return;
+    busyOps.add('planRestore');
+    disableWithFocusMemory(planRestoreBtn); planRestoreBtn.textContent = 'Comparing…';
+    render(); // restore inputs render disabled while comparing
     try {
       const r = await call(api.planRestore(selectedProfile, $('#restoreSnap').value.trim(), $('#restoreTarget').value.trim()));
       restorePreview = { profileId: selectedProfile, token: r.token, summary: r.summary };
       lastResult = null;
-      render();
-    } catch (e) { toast(e.message); render(); }
+    } catch (e) { toast(e.message); }
+    finally { busyOps.delete('planRestore'); render(); }
   });
   const discardRestore = $('#discardRestore');
   if (discardRestore) discardRestore.addEventListener('click', () => { restorePreview = null; render(); });
@@ -598,27 +882,36 @@ function bind() {
         in <code>${esc(s.target)}</code>. Nothing in the target folder will be deleted.</p>`,
       confirmLabel: 'Restore now', danger: s.overwriteCount > 0,
     });
-    if (!ok) return;
+    if (!ok || busyOps.has('runRestore') || !restorePreview) return;
+    busyOps.add('runRestore');
+    disableWithFocusMemory(runRestoreBtn);
     try {
       const r = await call(api.runRestore(selectedProfile, restorePreview.token, true));
       activeJob = { jobId: r.jobId, kind: 'restore' };
       restorePreview = null; lastResult = null;
-      render();
-    } catch (e) { toast(e.message); restorePreview = null; render(); }
+    } catch (e) { toast(e.message); restorePreview = null; }
+    finally { busyOps.delete('runRestore'); render(); }
   });
 
   document.querySelectorAll('[data-timer-install]').forEach(b =>
     b.addEventListener('click', async () => {
-      b.disabled = true;
+      const busyKey = 'timer:' + b.dataset.timerInstall;
+      if (busyOps.has(busyKey)) return;
+      busyOps.add(busyKey);
+      disableWithFocusMemory(b);
       try { const r = await call(api.timer(b.dataset.timerInstall, 'install')); toast(r.message); }
       catch (e) { toast(e.message); }
-      render();
+      finally { busyOps.delete(busyKey); render(); }
     }));
   document.querySelectorAll('[data-timer-remove]').forEach(b =>
     b.addEventListener('click', async () => {
+      const busyKey = 'timer:' + b.dataset.timerRemove;
+      if (busyOps.has(busyKey)) return;
+      busyOps.add(busyKey);
+      disableWithFocusMemory(b);
       try { const r = await call(api.timer(b.dataset.timerRemove, 'remove')); toast(r.message); }
       catch (e) { toast(e.message); }
-      render();
+      finally { busyOps.delete(busyKey); render(); }
     }));
 
   const cancelBtn = $('#jobCancel');
@@ -641,8 +934,24 @@ $('#menuBtn').addEventListener('click', () => {
 });
 $('#scrim').addEventListener('click', closeDrawer);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
-$('#refreshBtn').addEventListener('click', async () => {
-  if (profileDirty() && !(await confirmDiscardProfile())) return;
+/* A scheduled run may finish while the window sits open: re-read state
+   (the main process adopts the headless run's record from disk) when
+   the window regains focus. A job in progress defers it (the job-done
+   handler refreshes); a dirty form does not need to, because render()
+   preserves unsaved fields, focus, and selection. */
+let lastFocusRefresh = 0;
+function focusRefresh() {
+  if (document.visibilityState !== 'visible' || activeJob) return;
+  const now = Date.now();
+  if (now - lastFocusRefresh < 1000) return;
+  lastFocusRefresh = now;
+  refresh().catch(() => {});
+}
+window.addEventListener('focus', focusRefresh);
+document.addEventListener('visibilitychange', focusRefresh);
+/* Manual refresh discards nothing (render preserves dirty input), so
+   it needs no discard confirmation. */
+$('#refreshBtn').addEventListener('click', () => {
   refresh().catch(e => toast(e.message));
 });
 $('#reduceMotion').addEventListener('change', async e => {
@@ -660,10 +969,11 @@ api.onJobDone(async ({ jobId, ok, result, error, cancelled }) => {
   const kind = activeJob.kind;
   activeJob = null;
   if (ok && kind === 'backup') {
-    lastResult = { ok: true, text: `Backup complete: snapshot ${result.snapshot}, ${result.fileCount} files (${result.copied} copied, ${result.linked} linked${result.failures.length ? `, ${result.failures.length} failures` : ''})${result.verify ? ', hashes verified' : ''}.` };
+    lastResult = { ok: true, text: `Backup complete: snapshot ${result.snapshot}, ${result.fileCount} files (${result.copied} copied, ${result.linked} linked${result.skippedTotal ? `, ${result.skippedTotal} skipped by exclude rule or as links` : ''}${result.failures.length ? `, ${result.failures.length} failures` : ''})${result.verify ? ', hashes verified' : ''}.` };
     snapshotsCache = null;
   } else if (ok) {
-    lastResult = { ok: result.mismatches.length === 0, text: `Restore complete: ${result.written} files written and hash-verified, ${result.identical} already identical${result.failures.length ? `, ${result.failures.length} failures` : ''}${result.blocked.length ? `, ${result.blocked.length} blocked` : ''}.` };
+    const restoreOk = result.mismatches.length === 0 && result.failures.length === 0;
+    lastResult = { ok: restoreOk, text: `Restore ${restoreOk ? 'complete' : 'finished with problems'}: ${result.written} files written and hash-verified, ${result.identical} already identical${result.failures.length ? `, ${result.failures.length} failures (${result.failures.slice(0, 3).map(f => `${f.rel}: ${f.error}`).join('; ')})` : ''}${result.mismatches.length ? `, ${result.mismatches.length} hash mismatches` : ''}${result.blocked.length ? `, ${result.blocked.length} blocked` : ''}.` };
   } else {
     lastResult = { ok: false, text: cancelled ? `${kind === 'backup' ? 'Backup' : 'Restore'} cancelled. ${error}` : `Failed: ${error}` };
   }
@@ -676,8 +986,13 @@ refresh().catch(e => { $('#content').innerHTML = `<div class="card"><h2>Could no
    operation would be lost; then a clear Keep/Discard (or Stay/Cancel)
    choice is shown. The renderer also reports dirty/running state to the
    main process, which asks Stay / Exit before the window closes. */
+let backLawConfirmPending = null;
 function backLawConfirm({ title, body, keepLabel = 'Keep editing', discardLabel = 'Discard' }) {
-  return new Promise(resolve => {
+  /* Double navigation while the prompt is open must not stack a second
+     overlay whose answer could contradict the first; both callers get
+     the one decision. */
+  if (backLawConfirmPending) return backLawConfirmPending;
+  backLawConfirmPending = new Promise(resolve => {
     const overlay = document.createElement('div');
     overlay.setAttribute('role', 'alertdialog');
     overlay.setAttribute('aria-modal', 'true');
@@ -711,6 +1026,7 @@ function backLawConfirm({ title, body, keepLabel = 'Keep editing', discardLabel 
     const done = value => {
       document.removeEventListener('keydown', onKey, true);
       overlay.remove();
+      backLawConfirmPending = null;
       resolve(value);
     };
     const onKey = e => {
@@ -726,6 +1042,7 @@ function backLawConfirm({ title, body, keepLabel = 'Keep editing', discardLabel 
     document.body.appendChild(overlay);
     keep.focus();
   });
+  return backLawConfirmPending;
 }
 let __backLawLastState = '';
 function backLawReport(bridge, dirty, running, detail) {

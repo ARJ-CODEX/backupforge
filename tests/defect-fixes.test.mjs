@@ -166,8 +166,8 @@ test('job claims + cap flags (static): main claims before consuming plan tokens'
     const body = main.slice(main.indexOf(`handle('${handler}'`));
     assert.ok(body.indexOf('jobClaim.claimOrThrow') < body.indexOf('takePlan('),
       `${handler}: busy refusal cannot consume the preview token`);
-    assert.match(body.slice(0, 3000), /finally \{ jobs\.delete\(jobId\); jobClaim\.release\(claim\); \}/,
-      `${handler}: claim released on completion/failure/cancel`);
+    assert.match(body.slice(0, 3000), /finally \{ jobs\.delete\(jobId\); releaseLock\(\); jobClaim\.release\(claim\); \}/,
+      `${handler}: claim and cross-process lock released on completion/failure/cancel`);
   }
   for (const kind of ['profile save', 'profile delete', 'backup preview', 'verification',
     'restore preview', 'snapshot prune'])

@@ -89,21 +89,26 @@ test('partial read-back: restore reports a snapshot file tampered after the prev
     const target = path.join(rootDir, 'Restored');
     const plan = await engine.planRestore(profile, result.snapshot, target, {});
     assert.equal(plan.create.length, 2);
-    // Tamper one snapshot file after planning: read-back must catch it.
+    // Tamper one snapshot file after planning: pre-write verification must
+    // refuse it before it can overwrite anything (pre-dump hardening;
+    // previously it was written and only reported by read-back).
     const snapFile = path.join(engine.profileDir(profile), result.snapshot,
       plan.create[0].rel);
     await fsp.writeFile(snapFile, 'tampered-content');
     const r = await engine.executeRestore(profile, plan, {});
-    assert.deepEqual(r.mismatches, [plan.create[0].rel]);
+    assert.deepEqual(r.failures.map(f => f.rel), [plan.create[0].rel]);
+    assert.deepEqual(r.mismatches, []);
     assert.equal(r.written, 1, 'only the verified file counts as written');
+    assert.equal(fs.existsSync(path.join(target, plan.create[0].rel)), false,
+      'tampered file was never written to the target');
   } finally { await fsp.rm(rootDir, { recursive: true, force: true }); }
 });
 
 test('busy guard (static): renderer disables plan/run during a job, stale progress ignored', () => {
   const app = read('app.js');
-  assert.match(app, /id="planBackup" \$\{activeJob \? 'disabled' : ''\}/);
-  assert.match(app, /id="runBackup" \$\{activeJob \? 'disabled' : ''\}/);
-  assert.match(app, /id="runRestore" \$\{activeJob \? 'disabled' : ''\}/);
+  assert.match(app, /id="planBackup" \$\{activeJob \|\| busyOps\.has\('planBackup'\) \? 'disabled' : ''\}/);
+  assert.match(app, /id="runBackup" \$\{activeJob \|\| busyOps\.has\('runBackup'\) \? 'disabled' : ''\}/);
+  assert.match(app, /id="runRestore" \$\{activeJob \|\| busyOps\.has\('runRestore'\) \? 'disabled' : ''\}/);
   assert.match(app, /if \(!activeJob \|\| activeJob\.jobId !== jobId\) return;/,
     'progress/completion from a stale job cannot overwrite the current one');
   const main = read('main.js');

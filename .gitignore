@@ -4,3 +4,17 @@ dist/
 .build-tmp/
 .smoke-home/
 rust/target/
+release/
+coverage/
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+__pycache__/
+release-staging-*/

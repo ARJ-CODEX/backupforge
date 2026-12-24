@@ -18,6 +18,7 @@
    without it the runner degrades to process-group kill. */
 const { spawn } = require('child_process');
 const fs = require('fs');
+const { StringDecoder } = require('string_decoder');
 
 function parseProcStat(text) {
   const close = String(text).lastIndexOf(')');
@@ -192,6 +193,11 @@ function runChild(cmd, args, opts = {}) {
   const pollMs = opts.descendantPollMs == null ? 100 : opts.descendantPollMs;
   return new Promise(resolve => {
     let out = '', err = '', done = false;
+    /* StringDecoder, not String(chunk): a multi-byte UTF-8 character split
+       across pipe chunks (non-ASCII file names in child output) otherwise
+       becomes replacement characters. */
+    const outDecoder = new StringDecoder('utf8');
+    const errDecoder = new StringDecoder('utf8');
     let truncated = false, errTruncated = false, timedOut = false;
     let child;
     try {
@@ -211,6 +217,18 @@ function runChild(cmd, args, opts = {}) {
     let timer = null, forceTimer = null, graceTimer = null, pollTimer = null;
     function finish(code, e) {
       if (done) return; done = true;
+      /* Flush decoder tails on every settle path (close, exit grace, hard
+         settle, spawn error): a trailing incomplete sequence surfaces as
+         one replacement character instead of being silently dropped. */
+      const tailOut = outDecoder.end(), tailErr = errDecoder.end();
+      if (tailOut) {
+        if (out.length + tailOut.length <= maxOut) out += tailOut;
+        else { out += tailOut.slice(0, Math.max(0, maxOut - out.length)); truncated = true; }
+      }
+      if (tailErr) {
+        if (err.length + tailErr.length <= maxErr) err += tailErr;
+        else { err += tailErr.slice(0, Math.max(0, maxErr - err.length)); errTruncated = true; }
+      }
       clearTimeout(timer); clearTimeout(forceTimer); clearTimeout(graceTimer);
       clearInterval(pollTimer);
       if (opts.children) opts.children.delete(child);
@@ -243,12 +261,12 @@ function runChild(cmd, args, opts = {}) {
       }, timeoutMs);
     }
     child.stdout.on('data', d => {
-      const s = String(d);
+      const s = outDecoder.write(d);
       if (out.length + s.length <= maxOut) out += s;
       else { out += s.slice(0, Math.max(0, maxOut - out.length)); truncated = true; }
     });
     child.stderr.on('data', d => {
-      const s = String(d);
+      const s = errDecoder.write(d);
       if (err.length + s.length <= maxErr) err += s;
       else { err += s.slice(0, Math.max(0, maxErr - err.length)); errTruncated = true; }
     });

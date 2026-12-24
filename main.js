@@ -11,8 +11,9 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { runChild, killChildTree } = require('./run-child');
-const { JobClaim } = require('./job-claim');
+const { JobClaim, FileJobLock, acquireFileLockWait } = require('./job-claim');
 const core = require('./core');
+const { DiskStoreWatcher } = require('./store-sync');
 const engine = require('./engine');
 
 const HOME = os.homedir();
@@ -35,41 +36,107 @@ const engineOpts = () => ({ helperPath: helperPath() });
 
 /* ---------- persistent store (atomic JSON in userData) ---------- */
 function storePath() { return path.join(app.getPath('userData'), 'backupforge-store.json'); }
+function storeLockPath() { return path.join(app.getPath('userData'), 'backupforge-store.lock'); }
 let store = { profiles: [], history: [], settings: { reduceMotion: false } };
-async function loadStore() {
-  try {
-    const raw = JSON.parse(await fsp.readFile(storePath(), 'utf8'));
-    if (raw && Array.isArray(raw.profiles)) {
-      store.profiles = raw.profiles
-        .map(p => core.validateProfile(p, []).profile)
-        .filter(p => p.name && p.sources.length && p.destination);
-      store.history = Array.isArray(raw.history) ? raw.history.slice(0, 200) : [];
-      if (raw.settings && typeof raw.settings === 'object')
-        store.settings.reduceMotion = raw.settings.reduceMotion === true;
-    }
-  } catch { /* first run or unreadable store: start clean, never crash */ }
+/* Parse + sanitize a raw store record, or null when it is not a store.
+   A corrupt/hand-edited store must not create duplicate profile ids
+   (they would share a snapshot folder and timer unit) or unbounded
+   profile counts. First occurrence wins. */
+function parseStore(raw) {
+  if (!raw || !Array.isArray(raw.profiles)) return null;
+  const seenIds = new Set();
+  return {
+    profiles: raw.profiles
+      .map(p => core.validateProfile(p, []).profile)
+      .filter(p => p.name && p.sources.length && p.destination)
+      .filter(p => !seenIds.has(p.id) && seenIds.add(p.id))
+      .slice(0, core.MAX_PROFILES),
+    history: Array.isArray(raw.history) ? raw.history.slice(0, 200) : [],
+    settings: { reduceMotion: !!(raw.settings && typeof raw.settings === 'object' &&
+      raw.settings.reduceMotion === true) },
+  };
 }
-let saveTimer = null, saveGen = 0, storeDirty = false;
-let saveChain = Promise.resolve();
-async function writeStore(gen, body) {
+let storeWatcher = null;
+function watcher() {
+  if (!storeWatcher) storeWatcher = new DiskStoreWatcher(storePath(), parseStore);
+  return storeWatcher;
+}
+async function loadStore() {
+  // Stamp before reading, so a scheduled run finishing during startup
+  // still differs from the recorded stamp and is adopted on the first
+  // state read instead of being missed.
+  const stamp = await DiskStoreWatcher.stampOfFile(storePath());
+  try {
+    const parsed = parseStore(JSON.parse(await fsp.readFile(storePath(), 'utf8')));
+    if (parsed) store = parsed;
+  } catch { /* first run or unreadable store: start clean, never crash */ }
+  await watcher().noteCurrent(stamp);
+}
+/* Fresh on-disk store, or null when missing/unreadable/not a store.
+   Used before every save so this process never overwrites a record the
+   other process (GUI vs scheduled headless) wrote in the meantime. */
+async function readDiskStore() {
+  try { return parseStore(JSON.parse(await fsp.readFile(storePath(), 'utf8'))); }
+  catch { return null; }
+}
+function readDiskStoreSync() {
+  try { return parseStore(JSON.parse(fs.readFileSync(storePath(), 'utf8'))); }
+  catch { return null; }
+}
+async function writeStoreFile(record) {
   await fsp.mkdir(path.dirname(storePath()), { recursive: true });
   const tmp = `${storePath()}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
   try {
-    await fsp.writeFile(tmp, body, { encoding: 'utf8', flag: 'wx' });
-    // A newer save supersedes this one; never let an older pending write
-    // land after (and overwrite) a newer record.
-    if (gen !== saveGen) { await fsp.rm(tmp, { force: true }).catch(() => {}); return; }
+    await fsp.writeFile(tmp, JSON.stringify(record, null, 1), { encoding: 'utf8', flag: 'wx' });
+    const stamp = await DiskStoreWatcher.stampOfFile(tmp);
     await fsp.rename(tmp, storePath());
-    if (gen === saveGen) storeDirty = false;
+    return stamp; // stamp of exactly the record this process wrote
   } catch (e) { await fsp.rm(tmp, { force: true }).catch(() => {}); throw e; }
+}
+let saveTimer = null, saveGen = 0, storeDirty = false;
+let saveChain = Promise.resolve();
+async function writeStore(gen) {
+  // A newer save supersedes this one; never let an older pending write
+  // land after (and overwrite) a newer record.
+  if (gen !== saveGen) return;
+  // Serialize the read-merge-write against the other process (a
+  // scheduled headless run finishing at the same moment): adopt its
+  // newer last-run/history from disk instead of overwriting them with
+  // this process's older memory. The lock is held only for this save.
+  const release = await acquireFileLockWait(storeLockPath(), 'store save');
+  try {
+    if (gen !== saveGen) return;
+    const disk = await readDiskStore();
+    if (disk) store = core.adoptNewerRunState(store, disk);
+    const stamp = await writeStoreFile({ profiles: store.profiles, history: store.history, settings: store.settings });
+    await watcher().noteCurrent(stamp);
+    if (gen === saveGen) storeDirty = false;
+  } finally { release(); }
 }
 function saveStore() {
   storeDirty = true;
   const gen = ++saveGen;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    saveChain = saveChain.then(() => writeStore(gen, JSON.stringify(store, null, 1))).catch(() => {});
+    saveChain = saveChain.catch(() => {}).then(() => writeStore(gen)).catch(() => {});
   }, 150);
+}
+/* Durable save for user-confirmed changes (profile save/delete,
+   settings): the UI must not report "saved" while the only copy is a
+   debounced write that a full disk would silently swallow. Rejects on
+   failure so the caller surfaces it; storeDirty stays set for the
+   quit-time flush retry. */
+async function flushStore() {
+  clearTimeout(saveTimer);
+  storeDirty = true;
+  const gen = ++saveGen;
+  // Recover from an earlier failed save: chaining onto a rejected
+  // promise would skip every later flush and rethrow the stale error.
+  saveChain = saveChain.catch(() => {}).then(() => writeStore(gen));
+  await saveChain;
+}
+function fileLock() {
+  return new FileJobLock(path.join(app.getPath('userData'), 'backupforge-job.lock'));
 }
 /* The debounced save must not silently no-op on quit: flush synchronously
    (unique temp + rename) and invalidate any older in-flight write. */
@@ -77,13 +144,26 @@ function flushStoreSync() {
   clearTimeout(saveTimer);
   if (!storeDirty) return;
   saveGen++;
+  // Best-effort store lock (held only milliseconds by the other
+  // process); if it cannot be taken, still flush rather than lose the
+  // record on quit, after adopting any newer scheduled-run state.
+  const lock = new FileJobLock(storeLockPath());
+  let locked = false;
+  try { locked = lock.acquire('store save'); } catch {}
   try {
+    const disk = readDiskStoreSync();
+    if (disk) store = core.adoptNewerRunState(store, disk);
     fs.mkdirSync(path.dirname(storePath()), { recursive: true });
     const tmp = `${storePath()}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 1), { encoding: 'utf8', flag: 'wx' });
+    fs.writeFileSync(tmp, JSON.stringify(
+      { profiles: store.profiles, history: store.history, settings: store.settings }, null, 1),
+      { encoding: 'utf8', flag: 'wx' });
+    const stamp = DiskStoreWatcher.stampOfFileSync(tmp);
     fs.renameSync(tmp, storePath());
+    watcher().noteCurrentSync(stamp);
     storeDirty = false;
   } catch { /* last-resort flush; nothing safe left to do during quit */ }
+  finally { if (locked) lock.release(); }
 }
 function logHistory(entry) {
   store.history.unshift({ at: new Date().toISOString(), ...entry });
@@ -162,7 +242,11 @@ async function installTimer(profile) {
     const st = await fsp.lstat(path.join(dir, `${unitName(profile)}.${ext}`)).catch(() => null);
     if (st && st.isSymbolicLink()) throw new Error('Refused symbolic link in schedule unit path.');
   }
-  const service = `[Unit]\nDescription=BackupForge backup for profile ${profile.id} by A.R.J\n\n[Service]\nType=oneshot\nExecStart="${exe}" --backup-profile ${profile.id}\n`;
+  // systemd expands % specifiers and parses quotes in ExecStart; escape
+  // both so an install path containing % or " cannot break or redirect
+  // the unit. Profile id is regex-validated in core.
+  const exeEscaped = exe.replace(/%/g, '%%').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const service = `[Unit]\nDescription=BackupForge backup for profile ${profile.id} by A.R.J\n\n[Service]\nType=oneshot\nExecStart="${exeEscaped}" --backup-profile ${profile.id}\n`;
   const timer = `[Unit]\nDescription=BackupForge schedule for profile ${profile.id} by A.R.J\n\n[Timer]\nOnCalendar=${onCalendar(profile)}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n`;
   await fsp.writeFile(path.join(dir, `${unitName(profile)}.service`), service, 'utf8');
   await fsp.writeFile(path.join(dir, `${unitName(profile)}.timer`), timer, 'utf8');
@@ -176,16 +260,64 @@ async function installTimer(profile) {
       : `Timer files were written to ${dir}, but systemd could not enable them: ${(enable.err || reload.err || 'unknown error').trim().slice(0, 300)}`,
   };
 }
+function timerUnitPaths(profile) {
+  const dir = systemdDir();
+  return ['service', 'timer'].map(ext => path.join(dir, `${unitName(profile)}.${ext}`))
+    .concat(path.join(dir, 'timers.target.wants', `${unitName(profile)}.timer`));
+}
+function anyTimerUnitExists(profile) {
+  return timerUnitPaths(profile).some(p => {
+    try { fs.lstatSync(p); return true; } catch { return false; }
+  });
+}
 async function removeTimer(profile) {
-  await run('systemctl', ['--user', 'disable', '--now', `${unitName(profile)}.timer`]);
-  const dir = await assertSystemdDir().catch(() => null);
+  // Honest removal: never claim success while unit files or an enabled
+  // timer remain. A leftover timer for a deleted profile would keep
+  // firing (and could hijack a future profile reusing the id).
+  // Nothing installed is already removed, not a failure: systemctl
+  // disable/daemon-reload error on a unit that never existed (and on
+  // machines without a user bus), which used to make every profile
+  // deletion without a timer warn "removal incomplete".
+  if (!anyTimerUnitExists(profile))
+    return { ok: true, message: 'Schedule timer is not installed. The profile and its snapshots were not touched.' };
+  const disable = await run('systemctl', ['--user', 'disable', '--now', `${unitName(profile)}.timer`]);
+  const problems = [];
+  const dir = await assertSystemdDir().catch(e => { problems.push(e.message); return null; });
   if (dir) for (const ext of ['service', 'timer']) {
     const file = path.join(dir, `${unitName(profile)}.${ext}`);
     const st = await fsp.lstat(file).catch(() => null);
-    if (st && !st.isSymbolicLink()) await fsp.rm(file, { force: true }).catch(() => {});
+    if (!st) continue;
+    if (st.isSymbolicLink()) {
+      problems.push(`${file} is a symbolic link and was not deleted; remove it manually.`);
+      continue;
+    }
+    try { await fsp.rm(file, { force: true }); }
+    catch (e) { problems.push(`Could not delete ${file}: ${e.code || e.message}`); }
+    if (fs.existsSync(file)) problems.push(`${file} still exists after deletion.`);
   }
-  await run('systemctl', ['--user', 'daemon-reload']);
+  if (dir) {
+    // The enable symlink systemctl created; deleting the link itself
+    // never follows it. A non-link there is not ours to remove.
+    const wants = path.join(dir, 'timers.target.wants', `${unitName(profile)}.timer`);
+    const wst = await fsp.lstat(wants).catch(() => null);
+    if (wst && wst.isSymbolicLink())
+      await fsp.rm(wants, { force: true }).catch(e =>
+        problems.push(`Could not delete ${wants}: ${e.code || e.message}`));
+    else if (wst) problems.push(`${wants} is not a symbolic link and was not deleted; remove it manually.`);
+  }
+  const reload = await run('systemctl', ['--user', 'daemon-reload']);
+  if (reload.code !== 0)
+    problems.push(`systemd daemon-reload failed: ${(reload.err || 'unknown error').trim().slice(0, 200)}`);
+  /* A disable error with no unit files or enable link left (unit was
+     never loaded) is not an incomplete removal. */
+  if (disable.code !== 0 && !problems.length && anyTimerUnitExists(profile))
+    problems.push(`systemd could not disable the timer: ${(disable.err || 'unknown error').trim().slice(0, 200)}`);
+  if (problems.length)
+    return { ok: false, message: `Schedule timer removal incomplete: ${problems.join(' ')} The profile and its snapshots were not touched.` };
   return { ok: true, message: 'Schedule timer removed. The profile and its snapshots were not touched.' };
+}
+function timerFileExists(profile) {
+  return fs.existsSync(path.join(systemdDir(), `${unitName(profile)}.timer`));
 }
 async function timerStatus(profile) {
   const file = path.join(systemdDir(), `${unitName(profile)}.timer`);
@@ -203,7 +335,14 @@ function handle(channel, fn) {
   });
 }
 function registerIpc() {
-  handle('bf:state', async () => ({
+  handle('bf:state', async () => {
+    // A scheduled headless run may have finished while this window was
+    // open: adopt its last-run/history from disk (stamp-checked, and
+    // never over unsaved GUI state) so run state and overdue flags are
+    // current without a restart.
+    const reloaded = await watcher().reloadIfChanged(store, { dirty: storeDirty });
+    store = reloaded.store;
+    return {
     profiles: store.profiles.map(publicProfile),
     history: store.history.slice(0, 50),
     historyTotal: store.history.length, historyLimit: 50,
@@ -214,10 +353,11 @@ function registerIpc() {
       .map(n => path.join(HOME, n)).filter(p => fs.existsSync(p)),
     hashEngineAvailable: !!helperPath(),
     version: app.getVersion(),
-  }));
+    };
+  });
   handle('bf:settings', async ({ reduceMotion }) => {
     store.settings.reduceMotion = reduceMotion === true;
-    saveStore();
+    await flushStore();
     return store.settings;
   });
   handle('bf:pick-folder', async ({ title }) => {
@@ -230,27 +370,53 @@ function registerIpc() {
   });
   handle('bf:profile-save', ({ profile }) => jobClaim.run('profile save', async () => {
     const existing = profile && typeof profile.id === 'string' ? getProfile(profile.id) : null;
+    const previousSchedule = existing ? existing.schedule : null;
     const taken = store.profiles.filter(p => !existing || p.id !== existing.id).map(p => p.id);
     const v = core.validateProfile(profile, taken);
     if (!v.ok) throw new Error(v.errors.join(' '));
+    /* The store loader keeps at most MAX_PROFILES profiles; creating
+       one more would report "saved" and then silently vanish on the
+       next start. Refuse at the cap instead (edits always allowed). */
+    if (!existing && store.profiles.length >= core.MAX_PROFILES)
+      throw new Error(`Profile limit reached: at most ${core.MAX_PROFILES} profiles are kept. Delete a profile before creating another; nothing was saved.`);
     if (existing) {
       v.profile.createdAt = existing.createdAt;
       v.profile.lastRunAt = existing.lastRunAt;
       v.profile.lastSnapshot = existing.lastSnapshot;
       store.profiles = store.profiles.map(p => p.id === existing.id ? v.profile : p);
     } else store.profiles.push(v.profile);
-    saveStore();
-    return publicProfile(v.profile);
+    // Editing a profile invalidates its previews: a plan confirmed for the
+    // old sources/destination must never execute against the new ones.
+    for (const [k, entry] of plans) if (entry.profileId === v.profile.id) plans.delete(k);
+    await flushStore();
+    // An installed timer must track the saved schedule: reinstall with
+    // the new time on a schedule edit, remove it on Manual only. The
+    // profile is already saved, so a systemd failure is reported in
+    // timerSync (never as a false "saved" or a false "save failed").
+    let timerSync = null;
+    const action = core.timerSyncAction(previousSchedule, v.profile.schedule,
+      timerFileExists(v.profile));
+    if (action) {
+      const r = await (action === 'install' ? installTimer(v.profile) : removeTimer(v.profile))
+        .catch(e => ({ ok: false, message: `Schedule timer ${action} failed: ${e.message || e}` }));
+      timerSync = { action, ok: r.ok, message: r.message };
+    }
+    return { ...publicProfile(v.profile), timerSync };
   }));
   handle('bf:profile-delete', ({ id, confirmed }) => jobClaim.run('profile delete', async () => {
     const p = getProfile(id);
     if (!p) throw new Error('Profile not found.');
     if (confirmed !== true) throw new Error('Deleting a profile needs explicit confirmation.');
-    await removeTimer(p).catch(() => {});
+    const timer = await removeTimer(p)
+      .catch(e => ({ ok: false, message: `Schedule timer removal failed: ${e.message || e}` }));
+    for (const [k, entry] of plans) if (entry.profileId === p.id) plans.delete(k);
     store.profiles = store.profiles.filter(x => x.id !== p.id);
-    saveStore();
-    logHistory({ kind: 'profile-deleted', profile: p.name, detail: 'Profile removed. Snapshots on disk were kept.' });
-    return { deleted: p.id, note: 'Profile removed. Existing snapshots on disk were kept and can be deleted manually.' };
+    logHistory({ kind: 'profile-deleted', profile: p.name,
+      detail: `Profile removed. Snapshots on disk were kept.${timer.ok ? '' : ' ' + timer.message}` });
+    await flushStore();
+    return { deleted: p.id, timerOk: timer.ok,
+      note: 'Profile removed. Existing snapshots on disk were kept and can be deleted manually.' +
+        (timer.ok ? '' : ` Warning: ${timer.message}`) };
   }));
   handle('bf:plan-backup', ({ id }) => jobClaim.run('backup preview', async () => {
     const p = getProfile(id);
@@ -264,9 +430,12 @@ function registerIpc() {
     // Claim synchronously before consuming the single-use plan token, so
     // a busy refusal leaves the preview usable after the running job ends.
     const claim = jobClaim.claimOrThrow('backup');
+    let releaseLock;
+    try { releaseLock = fileLock().acquireOrThrow('backup'); }
+    catch (e) { jobClaim.release(claim); throw e; }
     let plan;
     try { plan = takePlan(token, 'backup', p.id); }
-    catch (e) { jobClaim.release(claim); throw e; }
+    catch (e) { releaseLock(); jobClaim.release(claim); throw e; }
     const jobId = crypto.randomBytes(8).toString('hex');
     const job = { cancelled: false, claim };
     jobs.set(jobId, job);
@@ -278,15 +447,18 @@ function registerIpc() {
           onProgress: (done, total, rel) => sendProgress(jobId, done, total, rel),
           isCancelled: () => job.cancelled,
         });
-        p.lastRunAt = new Date().toISOString();
-        p.lastSnapshot = result.snapshot;
+        // Re-fetch: a store save during the backup may have adopted a
+        // scheduled run's record and replaced the profile object.
+        const current = getProfile(p.id) || p;
+        current.lastRunAt = new Date().toISOString();
+        current.lastSnapshot = result.snapshot;
         saveStore();
-        logHistory({ kind: 'backup', profile: p.name, detail: `Snapshot ${result.snapshot}: ${result.fileCount} files, ${result.copied} copied, ${result.linked} linked, verified ${result.verify ? (result.verify.ok ? 'OK' : 'FAILED') : 'skipped'}.` });
+        logHistory({ kind: 'backup', profile: p.name, detail: `Snapshot ${result.snapshot}: ${result.fileCount} files, ${result.copied} copied, ${result.linked} linked${result.skippedTotal ? `, ${result.skippedTotal} skipped by rule/link` : ''}, verified ${result.verify ? (result.verify.ok ? 'OK' : 'FAILED') : 'skipped'}.` });
         if (win && !win.isDestroyed()) win.webContents.send('bf:job-done', { jobId, ok: true, result });
       } catch (e) {
         logHistory({ kind: 'backup-failed', profile: p.name, detail: String(e.message || e).slice(0, 300) });
         if (win && !win.isDestroyed()) win.webContents.send('bf:job-done', { jobId, ok: false, error: String(e.message || e).slice(0, 600), cancelled: !!e.cancelled });
-      } finally { jobs.delete(jobId); jobClaim.release(claim); }
+      } finally { jobs.delete(jobId); releaseLock(); jobClaim.release(claim); }
     })();
     return { jobId };
   });
@@ -298,7 +470,8 @@ function registerIpc() {
   handle('bf:snapshots', async ({ id }) => {
     const p = getProfile(id);
     if (!p) throw new Error('Profile not found.');
-    return { snapshots: await engine.listSnapshots(p), profileDir: engine.profileDir(p) };
+    return { snapshots: await engine.listSnapshots(p),
+      partials: await engine.listPartials(p), profileDir: engine.profileDir(p) };
   });
   handle('bf:verify', ({ id, snapshot }) => jobClaim.run('verification', async () => {
     const p = getProfile(id);
@@ -318,6 +491,7 @@ function registerIpc() {
         snapshot: plan.snapshot, target: plan.target,
         createCount: plan.create.length, overwriteCount: plan.overwrite.length,
         identicalCount: plan.identical.length,
+        directoryCount: (plan.directories || []).length,
         blockedCount: plan.blocked.length,
         blocked: plan.blocked.slice(0, SUMMARY_LIMIT),
         blockedTruncated: plan.blocked.length > SUMMARY_LIMIT,
@@ -333,9 +507,12 @@ function registerIpc() {
     if (!p) throw new Error('Profile not found.');
     if (confirmed !== true) throw new Error('Restore needs explicit confirmation after the preview.');
     const claim = jobClaim.claimOrThrow('restore');
+    let releaseLock;
+    try { releaseLock = fileLock().acquireOrThrow('restore'); }
+    catch (e) { jobClaim.release(claim); throw e; }
     let plan;
     try { plan = takePlan(token, 'restore', p.id); }
-    catch (e) { jobClaim.release(claim); throw e; }
+    catch (e) { releaseLock(); jobClaim.release(claim); throw e; }
     const jobId = crypto.randomBytes(8).toString('hex');
     const job = { cancelled: false, claim };
     jobs.set(jobId, job);
@@ -350,7 +527,7 @@ function registerIpc() {
         if (win && !win.isDestroyed()) win.webContents.send('bf:job-done', { jobId, ok: true, result });
       } catch (e) {
         if (win && !win.isDestroyed()) win.webContents.send('bf:job-done', { jobId, ok: false, error: String(e.message || e).slice(0, 600), cancelled: !!e.cancelled });
-      } finally { jobs.delete(jobId); jobClaim.release(claim); }
+      } finally { jobs.delete(jobId); releaseLock(); jobClaim.release(claim); }
     })();
     return { jobId };
   });
@@ -360,7 +537,10 @@ function registerIpc() {
     if (confirmed !== true) throw new Error('Deleting snapshots needs explicit confirmation.');
     if (!Array.isArray(snapshots) || !snapshots.length || snapshots.length > 100)
       throw new Error('Choose between 1 and 100 snapshots to delete.');
-    const r = await engine.pruneSnapshots(p, snapshots.map(s => String(s)));
+    const releaseLock = fileLock().acquireOrThrow('snapshot prune');
+    let r;
+    try { r = await engine.pruneSnapshots(p, snapshots.map(s => String(s))); }
+    finally { releaseLock(); }
     logHistory({ kind: 'prune', profile: p.name, detail: `Deleted snapshots: ${r.removed.join(', ') || 'none'}. Refused: ${r.refused.join(', ') || 'none'}.` });
     return r;
   }));
@@ -387,25 +567,67 @@ async function headlessBackup(profileId) {
   await loadStore();
   const p = getProfile(profileId);
   if (!p) { console.error(`BackupForge: profile not found: ${profileId}`); return 2; }
+  let releaseLock;
+  try { releaseLock = fileLock().acquireOrThrow('scheduled backup'); }
+  catch (e) { console.error(`BackupForge: ${e.message}`); return 1; }
   try {
-    const { plan, result } = await jobClaim.run('scheduled backup', async () => {
+    const { result } = await jobClaim.run('scheduled backup', async () => {
       const plan = await engine.planBackup(p, engineOpts());
       const result = await engine.executeBackup(p, plan, engineOpts());
       return { plan, result };
     });
-    p.lastRunAt = new Date().toISOString();
-    p.lastSnapshot = result.snapshot;
-    store.history.unshift({ at: new Date().toISOString(), kind: 'backup', profile: p.name, detail: `Scheduled snapshot ${result.snapshot}: ${result.fileCount} files.` });
-    await fsp.mkdir(path.dirname(storePath()), { recursive: true });
-    const tmp = `${storePath()}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
-    await fsp.writeFile(tmp, JSON.stringify(store, null, 1), { encoding: 'utf8', flag: 'wx' });
-    await fsp.rename(tmp, storePath());
+    try {
+      // Never write this process's stale in-memory store back: the GUI
+      // may have edited/added/deleted profiles or changed settings
+      // while this backup ran. Under the short store lock, re-read the
+      // fresh on-disk store and merge in only this run's last-run
+      // fields and history entry (core.mergeScheduledRun).
+      const releaseStore = await acquireFileLockWait(storeLockPath(), 'scheduled store save');
+      try {
+        const disk = await readDiskStore();
+        if (!disk)
+          throw new Error('the profile record on disk is missing or unreadable, so it was left untouched');
+        const merged = core.mergeScheduledRun(disk, {
+          profileId: p.id,
+          lastRunAt: new Date().toISOString(),
+          lastSnapshot: result.snapshot,
+          historyEntry: { at: new Date().toISOString(), kind: 'backup', profile: p.name, detail: `Scheduled snapshot ${result.snapshot}: ${result.fileCount} files${result.skippedTotal ? `, ${result.skippedTotal} skipped by rule/link` : ''}.` },
+        });
+        await writeStoreFile({ profiles: merged.profiles, history: merged.history, settings: merged.settings });
+        if (!merged.profileFound)
+          console.error(`BackupForge: warning: profile ${p.id} was removed while the scheduled backup ran; the snapshot is complete and the profile was not restored.`);
+      } finally { releaseStore(); }
+    } catch (e) {
+      // The snapshot itself is complete and verified; only the
+      // last-run record could not be saved. Say so instead of
+      // reporting the whole backup as failed.
+      console.error(`BackupForge: warning: snapshot ${result.snapshot} is complete, but the profile record could not be saved: ${e.message || e}`);
+    }
     console.log(`BackupForge: snapshot ${result.snapshot} complete (${result.fileCount} files, ${result.copied} copied, ${result.linked} linked).`);
     return 0;
   } catch (e) {
+    /* A failed scheduled run must be visible in the GUI history, not
+       only in the systemd journal: otherwise the profile just looks
+       overdue with no reason. Merge only the failure entry into the
+       fresh disk store (lastRunAt stays put, so it remains overdue).
+       Best effort: recording must never mask the original failure. */
+    try {
+      const releaseStore = await acquireFileLockWait(storeLockPath(), 'scheduled store save');
+      try {
+        const disk = await readDiskStore();
+        if (disk) {
+          const merged = core.mergeScheduledRun(disk, {
+            profileId: p.id,
+            historyEntry: { at: new Date().toISOString(), kind: 'backup-failed', profile: p.name,
+              detail: `Scheduled backup failed: ${String(e.message || e).slice(0, 300)}` },
+          });
+          await writeStoreFile({ profiles: merged.profiles, history: merged.history, settings: merged.settings });
+        }
+      } finally { releaseStore(); }
+    } catch { /* journal message below still reports the failure */ }
     console.error(`BackupForge: backup failed: ${e.message || e}`);
     return 1;
-  }
+  } finally { releaseLock(); }
 }
 
 /* ---------- window ---------- */
@@ -436,6 +658,11 @@ function createWindow() {
   win.removeMenu();
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', e => e.preventDefault());
+  win.webContents.on('will-attach-webview', e => e.preventDefault());
+  /* The renderer needs no device/notification permissions; deny by default
+     instead of inheriting Electron's permissive session defaults. */
+  win.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  win.webContents.session.setPermissionCheckHandler(() => false);
   backLaw.guard(win);
   win.loadFile(path.join(__dirname, 'index.html'));
 }

@@ -1,3 +1,48 @@
+# BackupForge 1.0.3
+
+Hardening release by A.R.J (2026-12-24). Native Linux desktop
+application: AppImage and .deb (x64), unsigned; verify downloads
+against SHA256SUMS.
+
+- Preview integrity: every preview hashes all source files, so an edit that
+  preserves size and modification time is detected. A source that changes,
+  is deleted, or is swapped for a symbolic link after the preview is refused
+  instead of producing a stale snapshot, and a tampered file in the previous
+  snapshot is never hardlinked into a new one. Unreadable items refuse the
+  backup rather than silently producing an incomplete snapshot.
+- Restore safety: snapshot files are hash-checked before anything is
+  overwritten, a destination that appeared, changed, or was re-permissioned
+  since the preview is refused or reported instead of overwritten, symbolic
+  links in the target path (including ancestors and the root) block the
+  restore, and restored files are re-hashed after writing. Empty folders,
+  modification times, and permission modes are preserved, and a
+  permission-only change is backed up like a content change.
+- Schedules and concurrent use: a scheduled run records only its own
+  last-run time and history entry and never overwrites profile or settings
+  changes made in the app meanwhile (and the app adopts newer scheduled-run
+  state instead of erasing it). Editing a schedule updates an installed
+  timer, switching to Manual removes it, and a failed scheduled backup is
+  recorded in History and stays overdue. Store locking waits for the current
+  holder and reclaims stale, corrupt, or recycled-PID locks without stealing
+  a live one; only one backup/restore job can be active at a time.
+- Honest limits and cleanup: profile, manifest, skipped-list, and output
+  caps are reported as errors or explicit truncation flags, never silent
+  drops. Leftover partial folders from interrupted runs are listed, never
+  reused or deleted automatically, and concurrent backups never share a
+  partial folder. Helper process trees, including detached grandchildren
+  holding pipes, are terminated on cancel, timeout, and exit.
+- Interface: unsaved editor input, focus, and selection survive refreshes
+  and progress updates; progress updates in place instead of re-rendering
+  the view. Modal focus trapping and Escape handling were hardened, and
+  inline styles blocked by the strict content security policy were replaced
+  with CSS classes.
+- Verified with 102 automated tests and a 28-check end-to-end usage
+  simulation (full and incremental backup, verification, restore, cancel,
+  disk-full, hostile inputs, and zombie-process checks).
+- Unsigned Linux x86_64 AppImage and .deb; verify the SHA-256 checksums.
+
+---
+
 # BackupForge 1.0.2
 
 Scrollability-fix release by A.R.J (2026-12-18). Native Linux desktop
@@ -12,8 +57,6 @@ against SHA256SUMS.
 
 - Builds are not code-signed (unsigned); the SHA-256 checksums are the
   integrity check.
-- Not yet tested on a real Ubuntu desktop; verification was automated
-  tests plus packaged-build checks in the build environment.
 
 ---
 

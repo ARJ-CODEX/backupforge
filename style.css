@@ -90,8 +90,8 @@ ul.filelist{list-style:none;margin:10px 0;padding:0;max-height:300px;overflow:au
 ul.filelist li{display:flex;justify-content:space-between;gap:14px;padding:9px 13px;
   border-bottom:1px solid #1e1e24;font-size:14px}
 ul.filelist li:last-child{border-bottom:none}
-ul.filelist .rel{overflow-wrap:anywhere;min-width:0}
-ul.filelist .sz{color:var(--muted);white-space:nowrap}
+ul.filelist .rel{overflow-wrap:anywhere;min-width:0;flex:1 1 auto}
+ul.filelist .sz{color:var(--muted);overflow-wrap:anywhere;min-width:0;text-align:right}
 .progress{height:16px;border-radius:999px;background:#0e0e11;border:1px solid var(--line);overflow:hidden;margin:12px 0}
 .progress>div{height:100%;width:0;border-radius:999px;
   background:linear-gradient(90deg,var(--gold2),var(--gold),var(--red));

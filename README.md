@@ -53,6 +53,19 @@ credited by chosen display name and GitHub profile as a development
 contributor; see [CONTRIBUTING.md](CONTRIBUTING.md). Credit is added only
 with verification and explicit consent, and ownership remains with A.R.J.
 
+## Version 1.0.3 — backup and restore hardening
+
+Previews now hash every source file and refuse sources that change after
+the preview, so a snapshot can never silently contain stale content.
+Restore hash-checks snapshot files before overwriting, refuses targets
+that changed since the preview or write through symbolic links, and
+re-hashes restored files after writing. Empty folders, modification
+times, and permission modes are preserved. Scheduled runs no longer
+overwrite profile or settings changes made in the app while they run,
+schedule edits update an installed timer, and size caps are reported
+honestly instead of silently dropping data. Unsaved editor input, focus,
+and selection now survive refreshes and progress updates.
+
 ## Version 1.0.2 — scrollability fix
 
 The navigation drawer now scrolls vertically, so every menu item and the drawer footer stay reachable in short windows and at larger font sizes.
@@ -68,7 +81,7 @@ After you confirm Exit, BackupForge stops its own helper processes and waits
 for cleanup, so no zombie or orphaned processes are left behind. Saved
 data and settings are preserved.
 
-Download BackupForge 1.0.2 (AppImage or .deb, Linux x86_64, unsigned) from
+Download BackupForge 1.0.3 (AppImage or .deb, Linux x86_64, unsigned) from
 the official releases page:
 https://github.com/ARJ-CODEX/backupforge/releases — verify your download
 against the published `SHA256SUMS` before installing.

@@ -22,7 +22,7 @@ contextBridge.exposeInMainWorld('backupForge', {
     historyTotal: 1, historyLimit: 50, historyTruncated: false,
     settings: { reduceMotion: false }, home: '/home/user',
     suggestions: ['/home/user/Documents', '/home/user/Pictures'],
-    hashEngineAvailable: true, version: '1.0.0',
+    hashEngineAvailable: true, version: '1.0.3',
   }),
   setSettings: r => ok({ reduceMotion: r }),
   pickFolder: () => ok({ path: null }),
