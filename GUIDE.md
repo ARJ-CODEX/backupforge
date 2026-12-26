@@ -88,7 +88,7 @@ The schedule timer did not run: check the Schedule view status, confirm the comp
 
 The free version is complete for local backup, incremental snapshots, hash verification, restore preview, exclude rules, and schedules.
 
-Planned Pro capabilities include encrypted snapshots, remote destinations, and retention policies. This build contains entitlement architecture only: there is no checkout, wallet, or payment code, and nothing to buy inside the app yet.
+Planned Pro capabilities include encrypted snapshots, remote destinations, and retention policies. This build contains entitlement architecture only: no Pro checkout is configured yet and there is nothing to buy inside the app. To support A.R.J, tap the coffee icon — it opens the official donate page.
 
 ## Contributors
 
@@ -96,7 +96,7 @@ BackupForge is owned and authored by A.R.J. A person who reports a verified bug 
 
 ## Platform notes
 
-BackupForge 1.0.3 is for Ubuntu/Linux x64, distributed as an AppImage and a .deb package. The AppImage needs FUSE or the --appimage-extract-and-run fallback on some systems. The .deb installs a desktop entry and icon through the system package manager. Builds are not code-signed; verify downloads against the published SHA-256 checksums.
+BackupForge 1.0.4 is for Ubuntu/Linux x64, distributed as an AppImage and a .deb package. The AppImage needs FUSE or the --appimage-extract-and-run fallback on some systems. The .deb installs a desktop entry and icon through the system package manager. Builds are not code-signed; verify downloads against the published SHA-256 checksums.
 
 ## Closing the app and unsaved changes
 

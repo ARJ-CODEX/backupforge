@@ -162,3 +162,51 @@ th,td{overflow-wrap:anywhere}
 .btn{max-width:100%;overflow-wrap:anywhere}
 .chip{max-width:100%}
 @media (max-width:560px){td:first-child{min-width:0}}
+
+/* A.R.J links: GitHub, apps home, donate */
+.arj-links{display:flex;align-items:center;justify-content:center;gap:14px}
+.arj-links a{width:46px;height:46px;flex:none;border-radius:50%;overflow:hidden;display:flex;align-items:center;justify-content:center;color:#f6d365;background:linear-gradient(160deg,#23232f,#101016);border:1px solid rgba(232,183,58,.55);box-shadow:0 8px 20px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,240,190,.28);transition:transform .18s ease,border-color .18s}
+.arj-links a:hover{transform:translateY(-2px) scale(1.04);border-color:#e01e2b}
+.arj-links a:active{transform:scale(.93)}
+.arj-links svg{width:25px;height:25px;fill:currentColor}
+.arj-links img{width:100%;height:100%;object-fit:cover;display:block}
+.drawer-foot .arj-links{margin:14px 0 2px}
+.arj-copy{margin:5px 0 0;text-align:center;color:#aa9c78;font-size:11px;letter-spacing:.4px}
+#toast,.toast{bottom:26px}
+@media(prefers-reduced-motion:reduce){.arj-links a{transition:none}}
+
+/* Menu-only A.R.J links (user law 2026-12-26): the menu/sidebar is
+   always open on desktop (hidden overlay drawer on narrow), so no
+   bottom footer bar in any state; the one icon set + © A.R.J live
+   in the menu footer and the old reserved strip is reclaimed
+   (--arj-strip stays 0). */
+.modal-back{padding-bottom:20px}
+.modal{max-height:calc(100vh - 40px)}
+@media(max-width:860px){body:has(#drawer.open)}
+
+body{display:flex;flex-direction:column;height:100vh;overflow:hidden}
+#app{flex:1 1 auto;min-height:0;height:auto}
+main{min-height:0}
+#content{flex:1 1 auto;min-height:0;overflow-y:auto}
+#nav{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.drawer-foot{flex:0 0 auto}
+[role="alertdialog"]{padding-bottom:20px!important}
+[role="alertdialog"]>div{max-height:calc(100vh - 40px)!important}
+#drawer{height:auto;align-self:stretch}
+@media(max-width:860px){#drawer{height:100vh}}
+/* Sidebar compaction: all eight nav items stay
+   visible above the sidebar footer icons at desktop height instead of
+   hiding the last item behind nav scroll. */
+#drawer{gap:10px;padding:14px 16px}
+.drawer-foot{padding-top:10px}
+.drawer-foot p{margin:6px 0}
+.switch-row{min-height:38px}
+
+@media(min-width:861px){
+  #toast,.toast{left:calc(50% + 136px);bottom:26px;max-width:min(620px,calc(100vw - 304px))}
+  .modal-back{padding:20px 20px 20px 292px}
+  .modal{max-height:calc(100vh - 40px)}
+  [role="alertdialog"]{padding:20px 20px 20px 292px!important}
+  [role="alertdialog"]>div{max-height:calc(100vh - 40px)!important}
+}
+

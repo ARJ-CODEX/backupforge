@@ -387,8 +387,8 @@ function viewPro() {
         <li>Retention policies (daily, weekly, monthly) with previewed pruning</li>
         <li>Priority support</li>
       </ul>
-      <div class="notice">This build contains entitlement architecture only. There is no checkout, wallet, or payment code,
-      and nothing to buy inside the app yet. Sponsor and payment details will be published by A.R.J when they are ready;
+      <div class="notice">This build contains entitlement architecture only. No Pro checkout is
+      configured yet and there is nothing to buy inside the app. To support A.R.J, tap the coffee icon — it opens the official donate page.
       BackupForge will never invent a payment address.</div></div>
   </div>`;
 }
@@ -494,7 +494,7 @@ function captureFormState(sameContext) {
      otherwise jumps a long form/list back to the top on an external
      refresh, leaving the restored focus off-screen. Deliberate
      navigation (go) scrolls to the top after render and wins. */
-  const scrollY = sameContext ? window.scrollY : null;
+  const scrollY = sameContext ? $('#content').scrollTop : null;
   const fieldScrolls = new Map();
   const listScrolls = sameContext
     ? [...$('#content').querySelectorAll('.filelist')].map(el => el.scrollTop) : [];
@@ -552,7 +552,7 @@ function restoreFormState(cap) {
   }
   if (cap.listScrolls) [...$('#content').querySelectorAll('.filelist')]
     .forEach((el, i) => { if (cap.listScrolls[i]) el.scrollTop = cap.listScrolls[i]; });
-  if (cap.scrollY != null) window.scrollTo(0, cap.scrollY);
+  if (cap.scrollY != null) $('#content').scrollTop = cap.scrollY;
   const desc = cap.focus;
   if (!desc) return;
   let target = null;
@@ -619,7 +619,7 @@ async function go(next) {
   closeDrawer();
   render();
   $('#content').focus({ preventScroll: true });
-  window.scrollTo(0, 0);
+  $('#content').scrollTop = 0;
   return true;
 }
 function closeDrawer() {

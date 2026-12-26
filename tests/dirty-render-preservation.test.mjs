@@ -49,7 +49,7 @@ test('dirty input, focus and selection survive external refresh and rerenders',
           profiles: profiles.map(p => ({ ...p })), history: [], historyTotal: 0,
           historyLimit: 50, historyTruncated: false, settings: { reduceMotion: false },
           home: '/home/user', suggestions: ['/home/user/Documents'],
-          hashEngineAvailable: false, version: '1.0.3',
+          hashEngineAvailable: false, version: '1.0.4',
         }),
         setSettings: r => ok({ reduceMotion: r }),
         pickFolder: () => ok({ path: null }),
@@ -250,14 +250,14 @@ test('dirty input, focus and selection survive external refresh and rerenders',
                 $('#pfName') && $('#pfName').value);
 
               /* Scroll position survives an external refresh. */
-              window.scrollTo(0, 300);
+              $('#content').scrollTop = 300;
               await sleep(100);
-              const scrollBefore = window.scrollY;
+              const scrollBefore = $('#content').scrollTop;
               await focusRefresh();
               check('scroll position survives focus refresh',
-                scrollBefore > 100 && Math.abs(window.scrollY - scrollBefore) < 5,
-                scrollBefore + ' -> ' + window.scrollY);
-              window.scrollTo(0, 0);
+                scrollBefore > 100 && Math.abs($('#content').scrollTop - scrollBefore) < 5,
+                scrollBefore + ' -> ' + $('#content').scrollTop);
+              $('#content').scrollTop = 0;
 
               /* Double navigation stacks only one discard prompt. */
               document.querySelector('[data-view="overview"]').click();

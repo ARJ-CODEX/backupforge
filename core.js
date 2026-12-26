@@ -411,8 +411,8 @@ function snapshotName(date) {
 }
 const SNAPSHOT_RE = /^\d{4}-\d{2}-\d{2}_\d{6}(-\d+)?$/;
 
-/* Pro / sponsor architecture placeholder. Entitlements are data only;
-   there is no checkout, wallet, or payment code in this build. */
+/* Pro architecture placeholder. Entitlements are data only; no Pro
+   checkout is configured. Support uses the official donate-page icon. */
 const ENTITLEMENTS = {
   free: ['profiles', 'incremental-backup', 'hash-verify', 'restore-preview', 'exclude-rules', 'schedule-info'],
   pro: ['encrypted-snapshots', 'remote-destinations', 'retention-policies', 'priority-support'],

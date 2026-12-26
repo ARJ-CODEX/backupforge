@@ -45,6 +45,13 @@ See [GUIDE.md](GUIDE.md) for the full user guide, and
   [docs/RUST_ASSESSMENT.md](docs/RUST_ASSESSMENT.md) for the measurement that
   justified it and the Node fallback.
 
+## Support and Pro
+
+BackupForge is free to use for local backup. Planned Pro capabilities are
+entitlement architecture only; no Pro checkout is configured yet and there
+is nothing to buy inside the app. To support A.R.J, use the coffee icon in
+the app, which opens the official donate page: https://arj-donate.pages.dev.
+
 ## License and credit
 
 Proprietary A.R.J License; see [LICENSE](LICENSE). BackupForge is owned and
@@ -52,6 +59,13 @@ authored by A.R.J. A person who reports a verified bug may opt in to be
 credited by chosen display name and GitHub profile as a development
 contributor; see [CONTRIBUTING.md](CONTRIBUTING.md). Credit is added only
 with verification and explicit consent, and ownership remains with A.R.J.
+
+## Version 1.0.4 — A.R.J links
+
+The app menu carries the A.R.J link icons — GitHub, the A.R.J apps home and the coffee donate icon — with © A.R.J below them.
+
+Download BackupForge 1.0.4 (AppImage or .deb, Linux x86_64, unsigned) from the official releases page:
+https://github.com/ARJ-CODEX/backupforge/releases — verify your download against the published `SHA256SUMS` before installing.
 
 ## Version 1.0.3 — backup and restore hardening
 
