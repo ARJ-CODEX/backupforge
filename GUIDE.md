@@ -1,12 +1,12 @@
 # BackupForge Guide
 
-By A.R.J. This guide mirrors the in-app Guide view.
+This guide mirrors the in-app Guide view.
 
 ## What BackupForge does
 
 BackupForge makes safe local backups of your Ubuntu user files. A profile says which folders to protect, where snapshots are stored, which files to exclude, and how often you intend to back up.
 
-Every backup is a dated snapshot folder containing real copies of your files plus a manifest with a SHA-256 hash for each file. You can open a snapshot in your file manager and read files directly, even without BackupForge.
+Every backup is a dated snapshot folder containing real copies of your files plus a manifest with a SHA-256 hash for each file. You can open a plain snapshot in your file manager and read files directly, even without BackupForge. Encrypted snapshots (below) can only be read through BackupForge with their passphrase.
 
 Unchanged files are hardlinked from the previous snapshot when the filesystem allows it, so keeping many snapshots costs little extra space. Only new and changed files are copied (incremental backup).
 
@@ -46,13 +46,19 @@ Open Snapshots to see every snapshot for a profile with its date, file count, an
 
 An untested backup is only a hope. Verify regularly, and occasionally restore a snapshot into a scratch folder to prove the full path works.
 
-Pruning deletes only the snapshots you tick, after a confirmation that lists them. BackupForge never prunes automatically. An incomplete partial folder left by an interrupted run is listed in the Snapshots view; it is never deleted automatically, and you can remove it manually when no backup is running.
+Pruning deletes only the snapshots you tick, after a confirmation that lists them. An incomplete partial folder left by an interrupted run is listed in the Snapshots view; it is never deleted automatically, and you can remove it manually when no backup is running.
+
+Search snapshots finds file paths across every snapshot of a profile: every word you type must appear in the path. Results show which snapshot holds each match, and Restore this file fills in a selective restore for exactly that file. Encrypted snapshots are searched only with their passphrase; without it they are reported as locked, never as having no matches.
+
+Retention policy: each profile keeps the newest snapshot always, the newest snapshots up to your keep count, and the newest snapshot of each retained day, week, and month. Preview retention policy lists exactly what would be kept (with reasons) and what would be deleted; deletion still needs your confirmation. Only if you explicitly turn on auto-apply in the profile does BackupForge apply the policy after each successful backup, and it never deletes the snapshot just created.
 
 ## Restoring
 
 Open Snapshots, choose Restore for a snapshot, and pick a target folder. The restore preview classifies every file as create, overwrite, or already identical, and blocks anything that would write through a symbolic link.
 
 Confirm the preview to restore. Only listed files are written; nothing in the target is deleted. Snapshot files are hash-checked before anything is overwritten, a destination that changed since the preview is refused instead of overwritten, and after writing, restored files are re-hashed and compared with the manifest.
+
+Selective restore: leave the selection empty to restore everything, or list one path or pattern per line — an exact path, a folder (everything under it), or a glob pattern such as *.pdf. The preview shows how many of the snapshot files are selected, and a selection matching nothing is refused instead of reporting an empty success.
 
 Restoring into a fresh empty folder first is the safest way to inspect a snapshot before overwriting live files.
 
@@ -66,9 +72,9 @@ Scheduled runs use the same preview, copy, and verification engine as manual run
 
 ## Data safety and privacy
 
-BackupForge works fully offline. It has no account, no telemetry, and no network access. Profiles and history are stored in your user configuration folder; snapshots are plain files with a JSON manifest.
+BackupForge works fully offline. It has no account, no telemetry, and no network access. Profiles and history are stored in your user configuration folder; plain snapshots are plain files with a JSON manifest.
 
-Snapshots are not encrypted in this version. Anyone with access to the backup disk can read them, so store the disk accordingly and consider full-disk encryption for the destination.
+Encrypted snapshots are free: turn on Encrypt snapshots in a profile and type a passphrase of at least 12 characters for each backup. Files and the manifest itself are encrypted with AES-256-GCM using a key derived from your passphrase (scrypt); file and folder names are hidden. The passphrase is never stored anywhere and cannot be recovered — losing it means losing those snapshots, so keep it somewhere safe. Only the snapshot date, file count, and total size stay visible in the snapshot list. Verify, search, and restore ask for the passphrase again. Encrypted profiles are manual only, because a scheduled run cannot ask for a passphrase, and every encrypted backup writes all files in full (hardlink sharing is not possible between encrypted snapshots). Plain snapshots remain readable by anyone with access to the backup disk, so store the disk accordingly.
 
 Open files can change while being copied; close important documents before backing up. BackupForge backs up user files, not a bootable system image, and does not preserve ownership, ACLs, or extended attributes.
 
@@ -86,9 +92,9 @@ The schedule timer did not run: check the Schedule view status, confirm the comp
 
 ## Pro and supporting development
 
-The free version is complete for local backup, incremental snapshots, hash verification, restore preview, exclude rules, and schedules.
+The free version is complete for local backup, incremental snapshots, hash verification, restore preview, exclude rules, schedules, encrypted snapshots, retention policies, selective restore, and snapshot search.
 
-Planned Pro capabilities include encrypted snapshots, remote destinations, and retention policies. This build contains entitlement architecture only: no Pro checkout is configured yet and there is nothing to buy inside the app. To support A.R.J, tap the coffee icon — it opens the official donate page.
+Planned Pro capabilities include remote destinations and priority support. This build contains entitlement architecture only: no Pro checkout is configured yet and there is nothing to buy inside the app. To support A.R.J, tap the coffee icon — it opens the official donate page.
 
 ## Contributors
 
@@ -96,7 +102,7 @@ BackupForge is owned and authored by A.R.J. A person who reports a verified bug 
 
 ## Platform notes
 
-BackupForge 1.0.4 is for Ubuntu/Linux x64, distributed as an AppImage and a .deb package. The AppImage needs FUSE or the --appimage-extract-and-run fallback on some systems. The .deb installs a desktop entry and icon through the system package manager. Builds are not code-signed; verify downloads against the published SHA-256 checksums.
+BackupForge 1.0.6 is for Ubuntu/Linux x64, distributed as an AppImage and a .deb package. The AppImage needs FUSE or the --appimage-extract-and-run fallback on some systems. The .deb installs a desktop entry and icon through the system package manager. Builds are not code-signed; verify downloads against the published SHA-256 checksums.
 
 ## Closing the app and unsaved changes
 

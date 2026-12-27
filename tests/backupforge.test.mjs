@@ -108,8 +108,11 @@ test('hostile manifest paths are rejected', () => {
 });
 test('entitlements: free features on, pro gated, no fake checkout data', () => {
   assert.equal(core.hasEntitlement('free', 'incremental-backup'), true);
-  assert.equal(core.hasEntitlement('free', 'encrypted-snapshots'), false);
-  assert.equal(core.hasEntitlement('pro', 'encrypted-snapshots'), true);
+  // Paid-feature batch: these are free and fully working now.
+  for (const f of ['encrypted-snapshots', 'retention-policies', 'selective-restore', 'snapshot-search'])
+    assert.equal(core.hasEntitlement('free', f), true, f);
+  assert.equal(core.hasEntitlement('free', 'remote-destinations'), false);
+  assert.equal(core.hasEntitlement('pro', 'remote-destinations'), true);
 });
 
 /* ---------- engine: full cycle ---------- */

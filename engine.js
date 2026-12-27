@@ -25,6 +25,110 @@ const MAX_MANIFEST_BYTES = 256 * 1024 * 1024;
 const children = new Set();
 function killChildren() { for (const c of children) killChildTree(c, 'SIGKILL'); children.clear(); }
 
+/* ---------- encrypted snapshots ----------
+   AES-256-GCM per file and for the manifest itself, key derived with
+   scrypt from a passphrase that is never stored anywhere. On disk an
+   encrypted snapshot holds only data/<sha256-of-path>.bfenc blobs and an
+   envelope manifest: file names, folder names, sizes per file, and
+   hashes stay inside the encrypted manifest. The envelope exposes only
+   the snapshot date, file count, and total plaintext bytes so the
+   snapshot list can render without the passphrase; that is documented
+   in the guide. Blob format: magic(7) + nonce(12) + ciphertext +
+   GCM tag(16). A wrong passphrase or any tampering fails GCM
+   authentication and is reported, never treated as success. */
+const ENC_MAGIC = Buffer.from('BFENC1\n');
+const SCRYPT = { N: 32768, r: 8, p: 1, maxmem: 128 * 1024 * 1024 };
+function deriveKey(passphrase, saltB64) {
+  return crypto.scryptSync(String(passphrase), Buffer.from(saltB64, 'base64'), 32, SCRYPT);
+}
+function checkPassphrase(passphrase, forBackup) {
+  if (typeof passphrase !== 'string' || !passphrase)
+    throw new Error('This snapshot is encrypted. Type its passphrase first; BackupForge never stores it, so it cannot be recovered if lost.');
+  if (passphrase.length > 1024) throw new Error('Passphrase is too long (at most 1024 characters).');
+  if (forBackup && passphrase.length < 12)
+    throw new Error('Use a passphrase of at least 12 characters for encrypted snapshots. It is never stored and cannot be recovered if lost.');
+}
+function encryptBuffer(key, plain) {
+  const nonce = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  const body = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return { nonce: nonce.toString('base64'), tag: cipher.getAuthTag().toString('base64'),
+    data: body.toString('base64') };
+}
+function decryptBuffer(key, enc) {
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(enc.nonce, 'base64'));
+  decipher.setAuthTag(Buffer.from(enc.tag, 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(enc.data, 'base64')), decipher.final()]);
+}
+async function encryptFileTo(src, dest, key) {
+  await fsp.mkdir(path.dirname(dest), { recursive: true });
+  const tmp = `${dest}.bf-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  const nonce = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  try {
+    const out = fs.createWriteStream(tmp, { flags: 'wx', mode: 0o600 });
+    out.write(Buffer.concat([ENC_MAGIC, nonce]));
+    await new Promise((resolve, reject) => {
+      const inp = fs.createReadStream(src);
+      inp.on('error', reject); out.on('error', reject); cipher.on('error', reject);
+      cipher.on('end', () => { out.end(cipher.getAuthTag(), resolve); });
+      inp.pipe(cipher).pipe(out, { end: false });
+    });
+    await fsp.rename(tmp, dest);
+  } catch (e) { await fsp.rm(tmp, { force: true }).catch(() => {}); throw e; }
+}
+/* Stream-decrypt a blob. When dest is null the plaintext is only hashed
+   (verification without writing plaintext to disk). Returns sha256 hex. */
+async function decryptBlob(blobPath, key, dest) {
+  const st = await fsp.lstat(blobPath);
+  if (!st.isFile() || st.isSymbolicLink()) throw new Error('encrypted blob is not a regular file');
+  const headLen = ENC_MAGIC.length + 12;
+  if (st.size < headLen + 16) throw new Error('encrypted blob is truncated or corrupt');
+  const fh = await fsp.open(blobPath, 'r');
+  let nonce, tag;
+  try {
+    const head = Buffer.alloc(headLen);
+    await fh.read(head, 0, headLen, 0);
+    if (!head.subarray(0, ENC_MAGIC.length).equals(ENC_MAGIC))
+      throw new Error('encrypted blob has a bad header; it is corrupt or not a BackupForge blob');
+    nonce = head.subarray(ENC_MAGIC.length);
+    tag = Buffer.alloc(16);
+    await fh.read(tag, 0, 16, st.size - 16);
+  } finally { await fh.close(); }
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+  decipher.setAuthTag(tag);
+  const hash = crypto.createHash('sha256');
+  let out = null, tmp = null;
+  if (dest) {
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    tmp = `${dest}.bf-tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+    out = fs.createWriteStream(tmp, { flags: 'wx', mode: 0o600 });
+  }
+  try {
+    await new Promise((resolve, reject) => {
+      decipher.on('error', reject);
+      if (out) out.on('error', reject);
+      decipher.on('data', chunk => { hash.update(chunk); if (out) out.write(chunk); });
+      decipher.on('end', () => { if (out) out.end(resolve); else resolve(); });
+      if (st.size === headLen + 16) decipher.end(); // empty file: no ciphertext bytes
+      else {
+        const inp = fs.createReadStream(blobPath, { start: headLen, end: st.size - 17 });
+        inp.on('error', reject);
+        inp.pipe(decipher);
+      }
+    });
+    if (dest) await fsp.rename(tmp, dest);
+  } catch (e) {
+    if (out) out.destroy();
+    if (tmp) await fsp.rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
+  return hash.digest('hex');
+}
+function blobRelFor(rel) {
+  return `data/${crypto.createHash('sha256').update(rel).digest('hex')}.bfenc`;
+}
+
 async function exists(p) { try { await fsp.lstat(p); return true; } catch { return false; } }
 /* Resolve symlinks in the existing part of a path (the tail may not exist
    yet), so overlap/containment checks see where writes would really go. */
@@ -122,13 +226,17 @@ async function listSnapshots(profile) {
         if (mst.size <= MAX_MANIFEST_BYTES)
           meta = JSON.parse(await fsp.readFile(path.join(full, MANIFEST), 'utf8'));
       } catch {}
-      const clean = meta ? core.sanitizeManifest(meta) : { ok: false, files: [] };
+      const encrypted = !!(meta && meta.encrypted === true);
+      const clean = meta && !encrypted ? core.sanitizeManifest(meta) : { ok: false, files: [], directories: [] };
       snaps.push({
-        name, path: full,
+        name, path: full, encrypted,
         createdAt: meta && typeof meta.createdAt === 'string' ? meta.createdAt : null,
-        fileCount: clean.files.length,
-        totalBytes: clean.files.reduce((a, f) => a + f.size, 0),
+        fileCount: encrypted && Number.isSafeInteger(meta.fileCount) ? meta.fileCount : clean.files.length,
+        totalBytes: encrypted && Number.isSafeInteger(meta.totalBytes) ? meta.totalBytes
+          : clean.files.reduce((a, f) => a + f.size, 0),
         dirCount: (clean.directories || []).length,
+        // An encrypted manifest cannot be judged without the passphrase;
+        // manifestOk stays false so nothing treats it as plain-readable.
         manifestOk: clean.ok, manifestTruncated: !!clean.truncated,
         manifestTotalFiles: clean.totalFiles || clean.files.length,
         verifiedAt: meta && typeof meta.verifiedAt === 'string' ? meta.verifiedAt : null,
@@ -137,13 +245,30 @@ async function listSnapshots(profile) {
   }
   return snaps.reverse(); // newest first (names sort chronologically)
 }
-async function readManifest(snapshotPath) {
+async function readManifest(snapshotPath, opts = {}) {
   const mst = await fsp.stat(path.join(snapshotPath, MANIFEST));
   if (mst.size > MAX_MANIFEST_BYTES)
     throw new Error(`Snapshot manifest is ${core.formatBytes(mst.size)}, above the ${core.formatBytes(MAX_MANIFEST_BYTES)} safety cap; refusing to parse it.`);
   const raw = JSON.parse(await fsp.readFile(path.join(snapshotPath, MANIFEST), 'utf8'));
+  if (raw && raw.encrypted === true) {
+    checkPassphrase(opts.passphrase, false);
+    const kdf = raw.kdf || {};
+    if (kdf.name !== 'scrypt' || typeof kdf.salt !== 'string' ||
+        !raw.manifestCipher || typeof raw.manifestCipher.data !== 'string')
+      throw new Error('Encrypted snapshot manifest is corrupt: missing key-derivation or cipher data.');
+    let inner;
+    try {
+      const key = deriveKey(opts.passphrase, kdf.salt);
+      inner = JSON.parse(decryptBuffer(key, raw.manifestCipher).toString('utf8'));
+      const clean = core.sanitizeManifest(inner);
+      return { raw: inner, envelope: raw, encrypted: true, key, salt: kdf.salt, ...clean };
+    } catch (e) {
+      if (e instanceof SyntaxError) throw new Error('Encrypted snapshot manifest decrypted to invalid data; it is corrupt.');
+      throw new Error('Wrong passphrase, or the encrypted snapshot manifest was tampered with. Nothing was read or written.');
+    }
+  }
   const clean = core.sanitizeManifest(raw);
-  return { raw, ...clean };
+  return { raw, encrypted: false, ...clean };
 }
 /* Leftover .partial folders from interrupted runs are recovery records:
    never reused or deleted automatically, but they must be visible so
@@ -271,11 +396,17 @@ async function planBackup(profile, opts = {}) {
     } catch (e) { skipped.push({ rel: f.rel, reason: `Unreadable file: ${e.code || e.message}`, error: true }); }
   });
   scan.length = 0; scan.push(...statted);
+  const encrypting = !!(profile.encryption && profile.encryption.enabled);
+  if (encrypting) checkPassphrase(opts.passphrase, true);
   const snaps = await listSnapshots(profile);
-  const prevSnap = snaps.find(s => s.manifestOk) || null;
+  const prevSnap = snaps.find(s => s.manifestOk || s.encrypted) || null;
   const prev = new Map();
   if (prevSnap) {
-    const m = await readManifest(prevSnap.path);
+    // An encrypted previous snapshot is read with the typed passphrase;
+    // a missing/wrong one refuses the preview instead of silently
+    // treating every file as new or, worse, as unchanged.
+    const m = await readManifest(prevSnap.path, { passphrase: opts.passphrase });
+    if (!m.ok) throw new Error(`Previous snapshot manifest is not trustworthy: ${m.errors.slice(0, 3).join(' ')}`);
     for (const f of m.files) prev.set(f.rel, f);
   }
   const { hashes, errors, engine } = await hashFiles(scan.map(f => f.abs), opts);
@@ -292,6 +423,13 @@ async function planBackup(profile, opts = {}) {
       'Fix the permissions, or add an exclude rule for items you do not want backed up.');
   if (compiled.truncated)
     warnings.push(`Exclude list truncated: ${compiled.total} patterns given, only the first ${core.MAX_EXCLUDES} were applied.`);
+  if (encrypting) {
+    // Each encrypted snapshot has its own salt/key, so unchanged files
+    // cannot be hardlinked from the previous snapshot; every file is
+    // encrypted and written again. The preview says so honestly.
+    cls.bytesToCopy = cls.bytesTotal;
+    warnings.push('Encrypted snapshot: every file is encrypted and written in full (hardlink sharing is not possible between encrypted snapshots). File and folder names are hidden; the snapshot date, file count, and total size stay visible in the snapshot list. If you lose the passphrase, the snapshot cannot be recovered.');
+  }
   if (destFree !== null && cls.bytesToCopy > destFree)
     warnings.push(`Not enough free space at the destination: need about ${core.formatBytes(cls.bytesToCopy)}, free ${core.formatBytes(destFree)}.`);
   const home = require('os').homedir();
@@ -305,6 +443,10 @@ async function planBackup(profile, opts = {}) {
     removedSinceLast: cls.removedSinceLast,
     bytesToCopy: cls.bytesToCopy, bytesTotal: cls.bytesTotal,
     destFreeBytes: destFree, warnings, hashEngine: engine,
+    encrypted: encrypting,
+    // Memory only, for the 15-minute preview token in the main process.
+    // Never written to disk, history, or logs.
+    passphrase: encrypting ? opts.passphrase : undefined,
   };
 }
 
@@ -391,6 +533,72 @@ async function executeBackup(profile, plan, opts = {}) {
     };
     const planDirs = (plan.directories || []).map(d =>
       typeof d === 'string' ? { rel: d } : d);
+    if (plan.encrypted || (profile.encryption && profile.encryption.enabled)) {
+      const passphrase = opts.passphrase || plan.passphrase;
+      checkPassphrase(passphrase, true);
+      const salt = crypto.randomBytes(16).toString('base64');
+      const key = deriveKey(passphrase, salt);
+      for (const d of planDirs) if (d.abs) {
+        const dst = await fsp.lstat(d.abs).catch(() => null);
+        if (!dst || dst.isSymbolicLink() || !dst.isDirectory() ||
+            (Number.isInteger(d.mode) && (dst.mode & 0o7777) !== d.mode))
+          throw new Error(`source folder changed since the preview (${d.rel}); run the preview again`);
+      }
+      await pool(plan.scan, 4, async f => {
+        checkCancel();
+        try {
+          await assertSourceUnchanged(f);
+          await encryptFileTo(f.abs, path.join(partial, blobRelFor(f.rel)), key);
+          copied++;
+        } catch (e) {
+          if (/changed since the preview/.test(e.message || '')) throw e;
+          failures.push({ rel: f.rel, error: e.code || e.message });
+        }
+        if (opts.onProgress) opts.onProgress(++done, total, f.rel);
+      });
+      checkCancel();
+      if (failures.length)
+        throw new Error(`Backup incomplete: ${failures.length} file(s) could not be encrypted ` +
+          `(first: ${failures[0].rel}: ${failures[0].error}). No snapshot was kept; ` +
+          'the previous snapshot is untouched. Free space or fix the destination and run again.');
+      const inner = {
+        app: 'BackupForge', version: 2, encrypted: true,
+        profileId: profile.id, profileName: profile.name,
+        createdAt: new Date().toISOString(), previousSnapshot: plan.previousSnapshot,
+        sources: profile.sources, excludes: profile.excludes,
+        files: plan.scan.map(f => ({ rel: f.rel, size: f.size, mtimeMs: f.mtimeMs, hash: f.hash,
+          blob: blobRelFor(f.rel),
+          ...(Number.isInteger(f.mode) ? { mode: f.mode } : {}) }))
+          .sort((a, b) => a.rel.localeCompare(b.rel)),
+        directories: planDirs.map(d => d.rel).sort(),
+        directoryModes: Object.fromEntries(planDirs
+          .filter(d => Number.isInteger(d.mode)).map(d => [d.rel, d.mode])),
+        skipped: plan.skipped.slice(0, 5000),
+        skippedTotal: plan.skipped.length,
+        skippedTruncated: plan.skipped.length > 5000,
+        failures,
+      };
+      const gate = await verifySnapshotDir(partial, inner.files, { ...opts, encryptionKey: key });
+      if (!gate.ok)
+        throw new Error(`Post-backup verification failed for ${gate.mismatches.length + gate.missing.length} file(s). The incomplete snapshot was not kept.`);
+      checkCancel();
+      const envelope = {
+        app: 'BackupForge', version: 2, encrypted: true,
+        profileId: profile.id, createdAt: inner.createdAt,
+        fileCount: inner.files.length,
+        totalBytes: inner.files.reduce((a, f) => a + f.size, 0),
+        kdf: { name: 'scrypt', N: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p, salt },
+        manifestCipher: encryptBuffer(key, Buffer.from(JSON.stringify(inner), 'utf8')),
+        ...(profile.verifyAfterBackup ? { verifiedAt: new Date().toISOString() } : {}),
+      };
+      await fsp.writeFile(path.join(partial, MANIFEST), JSON.stringify(envelope, null, 1), 'utf8');
+      await fsp.rename(partial, finalDir);
+      return { snapshot: name, path: finalDir, copied, linked: 0, failures,
+        verify: profile.verifyAfterBackup ? gate : null, encrypted: true,
+        fileCount: inner.files.length, bytesTotal: plan.bytesTotal,
+        bytesCopied: plan.bytesToCopy,
+        skippedTotal: plan.skipped.length, skippedTruncated: plan.skipped.length > 5000 };
+    }
     for (const d of planDirs) {
       if (d.abs) {
         const dst = await fsp.lstat(d.abs).catch(() => null);
@@ -521,6 +729,22 @@ async function executeBackup(profile, plan, opts = {}) {
 }
 
 async function verifySnapshotDir(dir, manifestFiles, opts = {}) {
+  if (opts.encryptionKey) {
+    const mismatches = [], missing = [];
+    await pool(manifestFiles, 4, async f => {
+      if (!f.blob) { missing.push(f.rel); return; }
+      const abs = path.join(dir, f.blob);
+      const real = await fsp.realpath(abs).catch(() => null);
+      const realDir = await fsp.realpath(dir).catch(() => path.resolve(dir));
+      if (!real || !core.isInside(real, realDir)) { missing.push(f.rel); return; }
+      try {
+        const h = await decryptBlob(abs, opts.encryptionKey, null);
+        if (h !== f.hash) mismatches.push(f.rel);
+      } catch { mismatches.push(f.rel); }
+    });
+    return { ok: mismatches.length === 0 && missing.length === 0,
+      checked: manifestFiles.length, mismatches, missing, errors: 0, hashEngine: 'aes-256-gcm+sha256' };
+  }
   // Every manifest file is checked. A file whose real path escapes the
   // snapshot through a symlinked folder counts as missing, never hashed
   // from outside the snapshot.
@@ -547,10 +771,11 @@ async function verifySnapshot(profile, snapshotName, opts = {}) {
   const dirStat = await fsp.lstat(dir).catch(() => null);
   if (!dirStat || !dirStat.isDirectory() || dirStat.isSymbolicLink())
     throw new Error('Snapshot folder is missing or is a symbolic link; refused.');
-  const m = await readManifest(dir);
+  const m = await readManifest(dir, opts);
   if (!m.ok) return { ok: false, checked: 0, mismatches: [], missing: [], manifestErrors: m.errors };
-  const r = await verifySnapshotDir(dir, m.files, opts);
-  return { ...r, manifestErrors: [] };
+  const r = await verifySnapshotDir(dir, m.files,
+    m.encrypted ? { ...opts, encryptionKey: m.key } : opts);
+  return { ...r, encrypted: !!m.encrypted, manifestErrors: [] };
 }
 
 /* chmod/utimes under the restore root without ever following a link.
@@ -662,8 +887,18 @@ async function planRestore(profile, snapshotName, targetDir, opts = {}) {
     throw new Error('Restore target must not be inside the snapshot, and the snapshot must not be inside the target.');
   await assertNoRealOverlap(target, snapDir,
     'Restore target and snapshot overlap after resolving symbolic links; refused.');
-  const m = await readManifest(snapDir);
+  const m = await readManifest(snapDir, opts);
   if (!m.ok) throw new Error(`Snapshot manifest is not trustworthy: ${m.errors.slice(0, 3).join(' ')}`);
+  // Selective restore: only the selected files (and their ancestor
+  // folders) enter the preview. A selection matching nothing is an
+  // explicit error, never an empty "successful" restore.
+  const sel = core.selectFiles(m.files, opts.select || []);
+  if (!sel.ok) throw new Error(sel.errors.join(' '));
+  if ((opts.select || []).filter(x => String(x).trim()).length && !sel.selected.length)
+    throw new Error('The selection matches no file in this snapshot. Check the paths or patterns; nothing was restored.');
+  const selectedFiles = sel.selected;
+  const selectedDirs = (m.directories || []).filter(d =>
+    !sel.patterns.length || selectedFiles.some(f => f.rel === d || f.rel.startsWith(d + '/')));
   const existing = new Map();
   const toHash = [];
   /* An ancestor folder below the target that is a symbolic link (or a
@@ -689,7 +924,7 @@ async function planRestore(profile, snapshotName, targetDir, opts = {}) {
     }
     return ancestorCache.get(dir);
   };
-  await pool(m.files, 32, async f => {
+  await pool(selectedFiles, 32, async f => {
     const abs = path.join(target, f.rel);
     if (await ancestorBlocked(f.rel)) {
       existing.set(f.rel, { size: -1, hash: null, blocked: true });
@@ -720,7 +955,7 @@ async function planRestore(profile, snapshotName, targetDir, opts = {}) {
       e.blocked = true;
     }
   }
-  const cls = core.classifyRestore(m.files, existing);
+  const cls = core.classifyRestore(selectedFiles, existing);
   const blocked = [...existing.entries()].filter(([, e]) => e.symlink || e.blocked).map(([rel]) => rel);
   // Record what the preview saw at each overwrite destination, so execution
   // can refuse if the target changed after the preview instead of silently
@@ -730,8 +965,13 @@ async function planRestore(profile, snapshotName, targetDir, opts = {}) {
       expectedHash: existing.get(f.rel).hash || null,
       expectedMode: existing.get(f.rel).mode }));
   return {
-    snapshot: snapshotName, target, realTarget, files: m.files, directories: m.directories || [],
-    directoryModes: m.directoryModes || {},
+    snapshot: snapshotName, target, realTarget, files: selectedFiles,
+    totalFiles: m.files.length, selectedCount: selectedFiles.length,
+    selection: sel.patterns, encrypted: !!m.encrypted,
+    passphrase: m.encrypted ? opts.passphrase : undefined,
+    directories: selectedDirs,
+    directoryModes: Object.fromEntries(Object.entries(m.directoryModes || {})
+      .filter(([d]) => selectedDirs.includes(d))),
     create: cls.create, overwrite,
     identical: cls.identical, blocked,
     // Blocked destinations are never written; do not count their bytes.
@@ -772,7 +1012,15 @@ async function executeRestore(profile, plan, opts = {}) {
   // Pre-verify snapshot content BEFORE overwriting anything: a corrupt or
   // tampered snapshot file must never replace a good target file and only
   // be reported afterwards by the read-back check.
-  const snapCheck = await verifySnapshotDir(snapDir, write, opts);
+  let encryptionKey = null;
+  if (plan.encrypted) {
+    checkPassphrase(plan.passphrase || opts.passphrase, false);
+    const m = await readManifest(snapDir, { passphrase: plan.passphrase || opts.passphrase });
+    if (!m.ok) throw new Error(`Snapshot manifest is not trustworthy: ${m.errors.slice(0, 3).join(' ')}`);
+    encryptionKey = m.key;
+  }
+  const snapCheck = await verifySnapshotDir(snapDir, write,
+    encryptionKey ? { ...opts, encryptionKey } : opts);
   const snapBad = new Set([...snapCheck.mismatches, ...snapCheck.missing]);
   for (const rel of snapBad)
     failures.push({ rel, error: 'snapshot file does not match its manifest hash; not restored' });
@@ -866,10 +1114,18 @@ async function executeRestore(profile, plan, opts = {}) {
             throw new Error('destination changed since the preview; run the preview again');
         }
       }
-      const realSrc = await fsp.realpath(path.join(snapDir, f.rel)).catch(() => null);
+      const srcRel = encryptionKey ? f.blob : f.rel;
+      if (!srcRel) throw new Error('Encrypted snapshot entry has no blob; refused.');
+      const realSrc = await fsp.realpath(path.join(snapDir, srcRel)).catch(() => null);
       if (!realSrc || !core.isInside(realSrc, realSnap))
         throw new Error('Snapshot file resolves outside the snapshot; refused.');
-      await copyFileAtomic(path.join(snapDir, f.rel), dest);
+      if (encryptionKey) {
+        const h = await decryptBlob(path.join(snapDir, srcRel), encryptionKey, dest);
+        if (h !== f.hash) {
+          await fsp.rm(dest, { force: true }).catch(() => {});
+          throw new Error('decrypted file does not match its manifest hash; not restored');
+        }
+      } else await copyFileAtomic(path.join(snapDir, f.rel), dest);
       // Mode/mtime through the fd chain, never a bare path: a segment
       // swapped for a link after the checks above must not redirect
       // chmod/utimes outside the approved target.
@@ -906,6 +1162,52 @@ async function executeRestore(profile, plan, opts = {}) {
   const { hashes } = await hashFiles(check.map(f => path.join(plan.target, f.rel)), opts);
   const mismatches = check.filter(f => hashes.get(path.join(plan.target, f.rel)) !== f.hash).map(f => f.rel);
   return { written: check.length - mismatches.length, failures, mismatches, identical: identicalVerified, blocked: plan.blocked };
+}
+
+/* Search file paths across every snapshot of a profile. Encrypted
+   snapshots without a (correct) passphrase are counted as locked, and
+   corrupt manifests as corrupt: neither is silently reported as
+   "no matches". Results are capped with an honest truncated flag. */
+async function searchSnapshots(profile, query, opts = {}) {
+  const probe = core.searchFiles([], query, 1);
+  if (!probe.ok) throw new Error(probe.errors.join(' '));
+  const limit = Number.isInteger(opts.limit) && opts.limit >= 1 && opts.limit <= 1000
+    ? opts.limit : 500;
+  const snaps = await listSnapshots(profile);
+  const results = [];
+  let total = 0, locked = 0, corrupt = 0, searched = 0;
+  for (const snap of snaps) {
+    let m;
+    try { m = await readManifest(snap.path, opts); }
+    catch (e) {
+      if (snap.encrypted) { locked++; continue; }
+      corrupt++; continue;
+    }
+    if (!m.ok) { corrupt++; continue; }
+    searched++;
+    const r = core.searchFiles(m.files, query, 1000);
+    total += r.total;
+    for (const f of r.results)
+      if (results.length < limit)
+        results.push({ snapshot: snap.name, rel: f.rel, size: f.size,
+          mtimeMs: f.mtimeMs, encrypted: !!snap.encrypted });
+  }
+  return { results, totalMatches: total, truncated: total > results.length,
+    limit, searchedSnapshots: searched, lockedSnapshots: locked,
+    corruptSnapshots: corrupt, totalSnapshots: snaps.length };
+}
+
+/* Retention preview: which snapshots the profile policy keeps and which
+   it would prune, with reasons. Deletes nothing; pruning still needs
+   the confirmed prune call (or the profile's explicit auto-apply). */
+async function retentionPreview(profile) {
+  const snaps = await listSnapshots(profile);
+  const policy = profile.retention || { keepLast: profile.keepSnapshots || 10,
+    keepDaily: 7, keepWeekly: 4, keepMonthly: 6, autoApply: false };
+  const plan = core.retentionPlan(snaps, policy);
+  if (!plan.ok) throw new Error(plan.errors.join(' '));
+  return { policy, keep: plan.keep, prune: plan.prune,
+    totalSnapshots: snaps.length };
 }
 
 /* Snapshots preserve directory modes, so a read-only folder (0500) would
@@ -952,5 +1254,5 @@ async function pruneSnapshots(profile, names) {
 module.exports = {
   MANIFEST, MAX_MANIFEST_BYTES, profileDir, listSnapshots, listPartials, readManifest, hashFiles, hashFilesNode,
   planBackup, executeBackup, verifySnapshot, verifySnapshotDir, planRestore, executeRestore,
-  pruneSnapshots, freeBytes, killChildren, sourcePrefixes, realpathLoose,
+  pruneSnapshots, freeBytes, killChildren, sourcePrefixes, realpathLoose, searchSnapshots, retentionPreview,
 };

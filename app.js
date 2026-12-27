@@ -20,6 +20,8 @@ let editingProfile = null;
 let backupPreview = null;   // {profileId, token, summary}
 let restorePreview = null;  // {profileId, token, summary}
 let snapshotsCache = null;  // {profileId, snapshots, profileDir}
+let searchState = null;     // {profileId, query, result}
+let retentionState = null;  // {profileId, preview}
 let activeJob = null;       // {jobId, kind}
 /* Renderer operations in flight (preview, verify, save, timer, ...).
    render() recreates buttons enabled, so without this a focus refresh
@@ -34,7 +36,8 @@ let profileFormInitial = null;
    every render so typed input survives rerenders and navigation. */
 const restoreDrafts = {};
 const PF_IDS = ['pfName', 'pfSources', 'pfDest', 'pfExcludes', 'pfFreq',
-  'pfTime', 'pfWeekday', 'pfKeep', 'pfVerify'];
+  'pfTime', 'pfWeekday', 'pfKeep', 'pfVerify', 'pfEncrypt',
+  'pfRetLast', 'pfRetDaily', 'pfRetWeekly', 'pfRetMonthly', 'pfRetAuto'];
 function profileFormValues() {
   const g = id => {
     const e = document.getElementById(id);
@@ -61,10 +64,10 @@ const VIEWS = [
   ['overview', 'Overview', 'Your backups at a glance'],
   ['profiles', 'Profiles', 'What to protect, and where'],
   ['backup', 'Backup', 'Preview first, then run'],
-  ['snapshots', 'Snapshots & Restore', 'Verify, restore, prune'],
+  ['snapshots', 'Snapshots & Restore', 'Search, verify, restore, retention'],
   ['schedule', 'Schedule', 'Daily or weekly, with a system timer'],
   ['guide', 'Guide', 'How BackupForge keeps your files safe'],
-  ['pro', 'Pro', 'Planned capabilities and support'],
+  ['pro', 'Pro', 'What is free, planned capabilities, and support'],
   ['settings', 'Settings & About', 'Motion, history, and version'],
 ];
 
@@ -180,7 +183,10 @@ function viewOverview() {
 function profileForm(p) {
   const isNew = !p;
   const v = p || { name: '', sources: [], destination: '', excludes: ['.cache', 'node_modules', '.Trash', '*.tmp', '*.part'],
-    schedule: { frequency: 'manual', time: '20:00', weekday: 0 }, keepSnapshots: 10, verifyAfterBackup: true };
+    schedule: { frequency: 'manual', time: '20:00', weekday: 0 }, keepSnapshots: 10, verifyAfterBackup: true,
+    encryption: { enabled: false },
+    retention: { keepLast: 10, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, autoApply: false } };
+  const ret = v.retention || { keepLast: v.keepSnapshots, keepDaily: 7, keepWeekly: 4, keepMonthly: 6, autoApply: false };
   const dis = busyOps.has('profileSave') ? 'disabled' : '';
   return `<div class="card"><h2>${isNew ? 'New profile' : `Edit profile: ${esc(v.name)}`}</h2>
     <label class="field"><span>Profile name</span>
@@ -214,7 +220,22 @@ function profileForm(p) {
     </div>
     <label class="switch-row"><span>Verify hashes after every backup (recommended)</span>
       <input type="checkbox" id="pfVerify" ${dis} ${v.verifyAfterBackup ? 'checked' : ''}></label>
-    <p class="muted small">Keeping guidance never deletes anything automatically. Pruning always asks you first and lists the snapshots.</p>
+    <label class="switch-row"><span>Encrypt snapshots with a passphrase (free)</span>
+      <input type="checkbox" id="pfEncrypt" ${dis} ${v.encryption && v.encryption.enabled ? 'checked' : ''}></label>
+    <p class="muted small">Encrypted snapshots hide file and folder names and contents (AES-256-GCM, passphrase never stored).
+    You type the passphrase for each backup, verify, search, and restore; if you lose it, encrypted snapshots cannot be recovered.
+    Encrypted profiles are manual only, because a scheduled run cannot ask for the passphrase. The snapshot date, file count, and total size stay visible in the list.</p>
+    <h3>Retention policy (free)</h3>
+    <div class="grid">
+      <label class="field"><span>Keep newest snapshots</span><input type="text" id="pfRetLast" inputmode="numeric" ${dis} value="${esc(ret.keepLast)}"></label>
+      <label class="field"><span>Keep daily (days)</span><input type="text" id="pfRetDaily" inputmode="numeric" ${dis} value="${esc(ret.keepDaily)}"></label>
+      <label class="field"><span>Keep weekly (weeks)</span><input type="text" id="pfRetWeekly" inputmode="numeric" ${dis} value="${esc(ret.keepWeekly)}"></label>
+      <label class="field"><span>Keep monthly (months)</span><input type="text" id="pfRetMonthly" inputmode="numeric" ${dis} value="${esc(ret.keepMonthly)}"></label>
+    </div>
+    <label class="switch-row"><span>Apply retention automatically after each successful backup</span>
+      <input type="checkbox" id="pfRetAuto" ${dis} ${ret.autoApply ? 'checked' : ''}></label>
+    <p class="muted small">Retention keeps the newest snapshot always, plus the newest snapshot of each retained day, week, and month.
+    With auto-apply off (the default), nothing is deleted until you preview the policy in Snapshots &amp; Restore and confirm the exact list.</p>
     <div class="row mt14">
       <button class="btn" id="pfSave" ${dis}>${isNew ? 'Create profile' : 'Save changes'}</button>
       <button class="btn ghost" id="pfCancel" ${dis}>Back</button>
@@ -228,7 +249,8 @@ function viewProfiles() {
     ${state.profiles.map(p => `<div class="card">
       <h2>${esc(p.name)}</h2>
       <div>${scheduleChip(p)}<span class="chip">${esc(p.schedule.frequency)}${p.schedule.frequency !== 'manual' ? ' at ' + esc(p.schedule.time) : ''}</span>
-      <span class="chip">${p.verifyAfterBackup ? 'Verify after backup: on' : 'Verify after backup: off'}</span></div>
+      <span class="chip">${p.verifyAfterBackup ? 'Verify after backup: on' : 'Verify after backup: off'}</span>
+      ${p.encryption && p.encryption.enabled ? '<span class="chip gold">Encrypted snapshots</span>' : ''}</div>
       <p class="muted small">Sources: ${p.sources.map(esc).join(' · ')}<br>
       Destination: ${esc(p.destination)}<br>
       Excludes: ${p.excludes.length ? p.excludes.map(esc).join(', ') : 'none'}<br>
@@ -264,6 +286,9 @@ function viewBackup() {
       <label class="field"><span>Profile</span>
         <select id="backupProfile">${profileOptions(p.id)}</select></label>
       <p class="muted small">Sources: ${p.sources.map(esc).join(' · ')}<br>Destination: ${esc(p.destination)}</p>
+      <label class="field"><span>${p.encryption && p.encryption.enabled ? 'Snapshot passphrase (at least 12 characters, never stored)' : 'Passphrase (only if the previous snapshot is encrypted)'}</span>
+        <input type="password" id="backupPass" autocomplete="off" placeholder="Passphrase, never stored"></label>
+      ${p.encryption && p.encryption.enabled ? '<p class="muted small">The passphrase is kept only in memory for this preview (15 minutes) and the backup itself. Losing it means losing the encrypted snapshots.</p>' : ''}
       <div class="row"><button class="btn" id="planBackup" ${activeJob || busyOps.has('planBackup') ? 'disabled' : ''}>Preview backup (dry run)</button></div>
       <p class="muted small">The preview hashes every source file and classifies everything before a single byte is written. Previews expire after 15 minutes.</p>
     </div>
@@ -312,7 +337,7 @@ function viewSnapshots() {
         <td><input type="checkbox" class="pruneBox" value="${esc(s.name)}" aria-label="Select snapshot ${esc(s.name)} for deletion"></td>
         <td><strong>${esc(s.name)}</strong><br><span class="muted small">${esc(fmtDate(s.createdAt))}</span></td>
         <td>${s.fileCount}</td><td>${esc(fmtBytes(s.totalBytes))}</td>
-        <td>${s.manifestOk ? '<span class="chip ok">Manifest OK</span>' : '<span class="chip bad">Manifest problem</span>'}
+        <td>${s.encrypted ? '<span class="chip gold">Encrypted</span>' : s.manifestOk ? '<span class="chip ok">Manifest OK</span>' : '<span class="chip bad">Manifest problem</span>'}
             ${s.verifiedAt ? '<span class="chip gold">Verified at backup</span>' : ''}
             ${s.manifestTruncated ? `<span class="chip bad">Manifest truncated (${s.manifestTotalFiles} files listed)</span>` : ''}</td>
         <td><div class="row">
@@ -322,12 +347,40 @@ function viewSnapshots() {
       <div class="row mt16">
         <button class="btn danger" id="pruneBtn" ${busyOps.has('prune') ? 'disabled' : ''}>Delete selected snapshots…</button>
       </div>
-      <p class="muted small">Deletion always asks for confirmation and lists the snapshots. Nothing is pruned automatically.
-      Guidance for this profile: keep about ${esc(p.keepSnapshots)} snapshots.</p></div>`
+      <p class="muted small">Deletion always asks for confirmation and lists the snapshots.
+      Retention policy: newest ${esc(p.retention ? p.retention.keepLast : p.keepSnapshots)}, daily ${esc(p.retention ? p.retention.keepDaily : 7)},
+      weekly ${esc(p.retention ? p.retention.keepWeekly : 4)}, monthly ${esc(p.retention ? p.retention.keepMonthly : 6)}${p.retention && p.retention.autoApply ? ', auto-applied after backups' : ''}.</p></div>`
       : '<div class="card empty"><div class="big">No snapshots yet</div><p>Run a backup from the Backup view.</p></div>') : ''}
+    <div class="card"><h2>Search snapshots</h2>
+      <label class="field"><span>Passphrase for encrypted snapshots (never stored)</span>
+        <input type="password" id="snapPass" autocomplete="off" placeholder="Only needed for encrypted snapshots"></label>
+      <label class="field"><span>Search file paths in every snapshot</span>
+        <input type="text" id="searchQuery" value="${esc(searchState && searchState.profileId === p.id ? searchState.query : '')}" placeholder="For example: report pdf"></label>
+      <div class="row"><button class="btn" id="searchBtn" ${busyOps.has('search') ? 'disabled' : ''}>Search snapshots</button>
+      <button class="btn ghost" id="retentionBtn" ${busyOps.has('retention') ? 'disabled' : ''}>Preview retention policy</button></div>
+      <p class="muted small">Every word must appear in the file path. Encrypted snapshots are searched only with their passphrase and are reported as locked without it, never as “no matches”.</p>
+      ${searchState && searchState.profileId === p.id ? `<h3>${searchState.result.totalMatches} match${searchState.result.totalMatches === 1 ? '' : 'es'} in ${searchState.result.searchedSnapshots} of ${searchState.result.totalSnapshots} snapshots</h3>
+        ${searchState.result.lockedSnapshots ? `<div class="notice danger">${searchState.result.lockedSnapshots} encrypted snapshot(s) were locked (missing or wrong passphrase) and were not searched.</div>` : ''}
+        ${searchState.result.corruptSnapshots ? `<div class="notice danger">${searchState.result.corruptSnapshots} snapshot(s) have a corrupt manifest and were not searched.</div>` : ''}
+        ${searchState.result.results.length ? `<table><tr><th>Snapshot</th><th>File</th><th>Size</th><th>Action</th></tr>
+          ${searchState.result.results.map(r => `<tr><td>${esc(r.snapshot)}${r.encrypted ? ' <span class="chip gold">Encrypted</span>' : ''}</td>
+            <td><code>${esc(r.rel)}</code></td><td>${esc(fmtBytes(r.size))}</td>
+            <td><button class="btn ghost" data-restore-file="${esc(r.snapshot)}" data-restore-rel="${esc(r.rel)}">Restore this file…</button></td></tr>`).join('')}</table>
+          ${searchState.result.truncated ? `<p class="muted small">Showing ${searchState.result.results.length} of ${searchState.result.totalMatches} matches (list capped at ${searchState.result.limit}). Narrow the search to see the rest.</p>` : ''}`
+          : '<p class="muted">No searched snapshot contains a matching path.</p>'}` : ''}
+      ${retentionState && retentionState.profileId === p.id ? `<h3>Retention preview</h3>
+        <p>Keep ${retentionState.preview.keep.length} of ${retentionState.preview.totalSnapshots} snapshots:</p>
+        <ul>${retentionState.preview.keep.map(k => `<li><code>${esc(k.name)}</code> <span class="muted small">${esc(k.reasons.join('; '))}</span></li>`).join('') || '<li>None</li>'}</ul>
+        <p>Would delete ${retentionState.preview.prune.length} snapshot${retentionState.preview.prune.length === 1 ? '' : 's'}:</p>
+        <ul>${retentionState.preview.prune.map(n => `<li><code>${esc(n)}</code></li>`).join('') || '<li>Nothing — every snapshot is kept by the policy.</li>'}</ul>
+        ${retentionState.preview.prune.length ? `<div class="row"><button class="btn danger" id="retentionApply" ${busyOps.has('retentionApply') ? 'disabled' : ''}>Delete exactly these ${retentionState.preview.prune.length} snapshots…</button></div>` : ''}` : ''}
+    </div>
     <div class="card" id="restoreCard"><h2>Restore</h2>
       <label class="field"><span>Snapshot name</span><input type="text" id="restoreSnap" ${busyOps.has('planRestore') || busyOps.has('runRestore') ? 'disabled' : ''} value="${esc(restoreDrafts[p.id] && restoreDrafts[p.id].snap != null ? restoreDrafts[p.id].snap : (rp ? rp.snapshot : (snaps && snaps[0] ? snaps[0].name : '')))}" placeholder="2026-12-16_200000"></label>
       <label class="field"><span>Target folder</span><input type="text" id="restoreTarget" ${busyOps.has('planRestore') || busyOps.has('runRestore') ? 'disabled' : ''} value="${esc(restoreDrafts[p.id] && restoreDrafts[p.id].target != null ? restoreDrafts[p.id].target : (rp ? rp.target : ''))}" placeholder="/home/you/RestoredFiles"></label>
+      <label class="field"><span>Only restore these paths or patterns (optional, one per line)</span>
+        <textarea id="restoreSelect" ${busyOps.has('planRestore') || busyOps.has('runRestore') ? 'disabled' : ''} placeholder="Leave empty to restore everything. Examples: Documents/report.pdf, Pictures, *.pdf">${esc(restoreDrafts[p.id] && restoreDrafts[p.id].select != null ? restoreDrafts[p.id].select : '')}</textarea></label>
+      <p class="muted small">Selective restore: an exact path, a folder (everything under it), or a glob pattern. The preview lists exactly what will be written; a selection matching nothing is refused.</p>
       <div class="row"><button class="btn ghost" id="pickTarget" ${busyOps.has('planRestore') || busyOps.has('runRestore') ? 'disabled' : ''}>Choose target…</button>
       <button class="btn" id="planRestore" ${activeJob || busyOps.has('planRestore') ? 'disabled' : ''}>Preview restore (dry run)</button></div>
       <p class="muted small">Restore never deletes files in the target. Overwrites are listed in the preview and need your confirmation.</p>
@@ -337,7 +390,7 @@ function viewSnapshots() {
           <div><div class="stat red">${rp.overwriteCount}</div><p class="muted">Files to overwrite</p></div>
           <div><div class="stat">${rp.identicalCount}</div><p class="muted">Already identical</p></div>
         </div>
-        <p>To write: <strong>${esc(fmtBytes(rp.bytesToWrite))}</strong>.</p>
+        <p>To write: <strong>${esc(fmtBytes(rp.bytesToWrite))}</strong>.${rp.selection && rp.selection.length ? ` Selective restore: ${rp.selectedCount} of ${rp.totalFiles} files selected.` : ''}${rp.encrypted ? ' Encrypted snapshot.' : ''}</p>
         ${rp.blocked.length ? `<div class="notice danger">Blocked (${rp.blockedCount != null ? rp.blockedCount : rp.blocked.length}; symbolic link, non-file, or unreadable file at or above the destination, will not be touched): ${rp.blocked.map(esc).join(', ')}${rp.blockedTruncated ? ` … showing ${rp.blocked.length} of ${rp.blockedCount} (list capped at ${rp.sampleLimit || 200})` : ''}</div>` : ''}
         <h3>Files to create</h3>${fileList(rp.create, 'No new files.', rp.createTruncated, rp.createCount, rp.sampleLimit)}
         <h3>Files to overwrite</h3>${fileList(rp.overwrite, 'Nothing will be overwritten.', rp.overwriteTruncated, rp.overwriteCount, rp.sampleLimit)}
@@ -379,12 +432,12 @@ function viewPro() {
   return `<div class="view">
     <div class="card"><h2>Free version</h2>
       <p>Complete for local backup: profiles, incremental snapshots with hardlinks, SHA-256 verification,
-      restore preview, exclude rules, schedules with a system timer, and a full guide. No account, no telemetry, fully offline.</p></div>
+      restore preview, exclude rules, schedules with a system timer, encrypted snapshots with a passphrase you control,
+      retention policies (daily, weekly, monthly) with previewed pruning, selective restore, snapshot search,
+      and a full guide. No account, no telemetry, fully offline.</p></div>
     <div class="card"><h2>Planned Pro capabilities</h2>
       <ul>
-        <li>Encrypted snapshots with a passphrase you control</li>
         <li>Remote and removable-media destinations with rotation</li>
-        <li>Retention policies (daily, weekly, monthly) with previewed pruning</li>
         <li>Priority support</li>
       </ul>
       <div class="notice">This build contains entitlement architecture only. No Pro checkout is
@@ -399,7 +452,7 @@ function viewSettings() {
         <input type="checkbox" id="settingsMotion" ${state.settings.reduceMotion ? 'checked' : ''}></label>
       <p class="muted small">Animations also respect your operating system reduced-motion preference.</p></div>
     <div class="card"><h2>About</h2>
-      <p><strong>BackupForge ${esc(state.version)}</strong> by A.R.J. Safe local backup and restore for Ubuntu.</p>
+      <p><strong>BackupForge ${esc(state.version)}</strong>. Safe local backup and restore for Ubuntu.</p>
       <p class="muted small">Hash engine: ${state.hashEngineAvailable ? 'Rust helper (measured faster) with Node fallback' : 'Node fallback (Rust helper not found)'}.
       Proprietary A.R.J License. Works fully offline; no account and no telemetry.</p></div>
     <div class="card"><h2>History</h2>
@@ -467,10 +520,11 @@ function snapshotFieldBaseline() {
 function syncRestoreDraft() {
   const snap = document.getElementById('restoreSnap');
   const target = document.getElementById('restoreTarget');
-  if ((!snap && !target) || !lastRenderProfile) return;
+  const select = document.getElementById('restoreSelect');
+  if ((!snap && !target && !select) || !lastRenderProfile) return;
   const draft = restoreDrafts[lastRenderProfile] ||
-    (restoreDrafts[lastRenderProfile] = { snap: null, target: null });
-  for (const [el, prop] of [[snap, 'snap'], [target, 'target']]) {
+    (restoreDrafts[lastRenderProfile] = { snap: null, target: null, select: null });
+  for (const [el, prop] of [[snap, 'snap'], [target, 'target'], [select, 'select']]) {
     if (!el) continue;
     const base = renderedFieldBaseline.get(`#${el.id}`);
     if (base === undefined || el.value !== base) draft[prop] = el.value;
@@ -504,6 +558,7 @@ function captureFormState(sameContext) {
     /* State-backed and saved immediately on change; never preserved
        over fresh state. */
     if (el.id === 'settingsMotion') continue;
+    if (el.type === 'password') continue; // passphrases are never preserved across rerenders
     const key = fieldKey(el);
     if (!key) continue;
     const value = fieldValue(el);
@@ -729,6 +784,14 @@ function bind() {
       schedule: { frequency: $('#pfFreq').value, time: $('#pfTime').value || '20:00', weekday: Number($('#pfWeekday').value) },
       keepSnapshots: Number($('#pfKeep').value),
       verifyAfterBackup: $('#pfVerify').checked,
+      encryption: { enabled: $('#pfEncrypt').checked },
+      retention: {
+        keepLast: Number($('#pfRetLast').value),
+        keepDaily: Number($('#pfRetDaily').value),
+        keepWeekly: Number($('#pfRetWeekly').value),
+        keepMonthly: Number($('#pfRetMonthly').value),
+        autoApply: $('#pfRetAuto').checked,
+      },
     };
     busyOps.add('profileSave');
     disableWithFocusMemory(pfSave);
@@ -737,7 +800,7 @@ function bind() {
       const saved = await call(api.saveProfile(profile));
       selectedProfile = saved.id;
       editingProfile = null; profileFormInitial = null;
-      backupPreview = restorePreview = snapshotsCache = null;
+      backupPreview = restorePreview = snapshotsCache = searchState = retentionState = null;
       toast(saved.timerSync
         ? `Profile saved: ${saved.name}. ${saved.timerSync.ok
           ? (saved.timerSync.action === 'install'
@@ -758,7 +821,8 @@ function bind() {
     busyOps.add('planBackup');
     disableWithFocusMemory(planBtn); planBtn.textContent = 'Scanning and hashing…';
     try {
-      const r = await call(api.planBackup(selectedProfile));
+      const passEl = document.getElementById('backupPass');
+      const r = await call(api.planBackup(selectedProfile, passEl ? passEl.value : undefined));
       backupPreview = { profileId: selectedProfile, token: r.token, summary: r.summary };
       lastResult = null;
     } catch (e) { toast(e.message); }
@@ -780,7 +844,7 @@ function bind() {
   });
 
   const snapSel = $('#snapProfile');
-  if (snapSel) snapSel.addEventListener('change', () => { selectedProfile = snapSel.value; snapshotsCache = null; restorePreview = null; render(); });
+  if (snapSel) snapSel.addEventListener('change', () => { selectedProfile = snapSel.value; snapshotsCache = null; restorePreview = null; searchState = null; retentionState = null; render(); });
   const loadBtn = $('#loadSnaps');
   if (loadBtn) loadBtn.addEventListener('click', async () => {
     if (busyOps.has('loadSnaps')) return;
@@ -797,7 +861,8 @@ function bind() {
       busyOps.add(busyKey);
       disableWithFocusMemory(b); b.textContent = 'Verifying…';
       try {
-        const r = await call(api.verify(selectedProfile, b.dataset.verify));
+        const passEl = document.getElementById('snapPass');
+        const r = await call(api.verify(selectedProfile, b.dataset.verify, passEl ? passEl.value : undefined));
         lastResult = r.ok
           ? { ok: true, text: `Snapshot ${b.dataset.verify} verified: all ${r.checked} file hashes match the manifest.` }
           : { ok: false, text: `Snapshot ${b.dataset.verify} has problems: ${r.mismatches.length} mismatched, ${r.missing.length} missing. ${(r.mismatches.concat(r.missing)).slice(0, 8).join(', ')}${r.mismatches.length + r.missing.length > 8 ? ` … and ${r.mismatches.length + r.missing.length - 8} more (list truncated)` : ''}` };
@@ -835,6 +900,65 @@ function bind() {
     } catch (e) { toast(e.message); }
     finally { busyOps.delete('prune'); render(); }
   });
+  const searchBtn = $('#searchBtn');
+  if (searchBtn) searchBtn.addEventListener('click', async () => {
+    if (busyOps.has('search')) return;
+    const query = $('#searchQuery').value.trim();
+    const passEl = document.getElementById('snapPass');
+    busyOps.add('search');
+    disableWithFocusMemory(searchBtn); searchBtn.textContent = 'Searching…';
+    try {
+      const result = await call(api.searchSnapshots(selectedProfile, query, passEl ? passEl.value : undefined));
+      searchState = { profileId: selectedProfile, query, result };
+    } catch (e) { toast(e.message); }
+    finally { busyOps.delete('search'); render(); }
+  });
+  const retentionBtn = $('#retentionBtn');
+  if (retentionBtn) retentionBtn.addEventListener('click', async () => {
+    if (busyOps.has('retention')) return;
+    busyOps.add('retention');
+    disableWithFocusMemory(retentionBtn);
+    try {
+      const preview = await call(api.retentionPreview(selectedProfile));
+      retentionState = { profileId: selectedProfile, preview };
+    } catch (e) { toast(e.message); }
+    finally { busyOps.delete('retention'); render(); }
+  });
+  const retentionApply = $('#retentionApply');
+  if (retentionApply) retentionApply.addEventListener('click', async () => {
+    const targets = retentionState && retentionState.profileId === selectedProfile
+      ? retentionState.preview.prune : [];
+    if (!targets.length) return;
+    const ok = await confirmModal({
+      title: 'Apply retention policy?',
+      bodyHtml: `<p>The following ${targets.length} snapshot${targets.length === 1 ? '' : 's'} will be deleted permanently. This cannot be undone.</p>
+        <ul>${targets.map(c => `<li><code>${esc(c)}</code></li>`).join('')}</ul>`,
+      confirmLabel: `Delete ${targets.length} snapshot${targets.length === 1 ? '' : 's'}`, danger: true,
+    });
+    if (!ok || busyOps.has('retentionApply')) return;
+    busyOps.add('retentionApply');
+    disableWithFocusMemory(retentionApply);
+    try {
+      const r = await call(api.prune(selectedProfile, targets, true));
+      toast(`Retention applied. Deleted: ${r.removed.join(', ') || 'none'}${r.refused.length ? `. Refused: ${r.refused.join(', ')}` : ''}`);
+      retentionState = null; searchState = null;
+      await loadSnapshots(selectedProfile);
+      await refresh();
+    } catch (e) { toast(e.message); }
+    finally { busyOps.delete('retentionApply'); render(); }
+  });
+  document.querySelectorAll('[data-restore-file]').forEach(b =>
+    b.addEventListener('click', () => {
+      $('#restoreSnap').value = b.dataset.restoreFile;
+      const sel = document.getElementById('restoreSelect');
+      if (sel) sel.value = b.dataset.restoreRel;
+      restorePreview = null;
+      render();
+      const card = $('#restoreCard');
+      if (card) card.scrollIntoView({ behavior: document.body.classList.contains('reduce-motion') ? 'auto' : 'smooth' });
+      const target = $('#restoreTarget');
+      if (target) target.focus();
+    }));
   const pickTarget = $('#pickTarget');
   if (pickTarget) pickTarget.addEventListener('click', async () => {
     const r = await call(api.pickFolder('Choose the restore target folder')).catch(() => ({ path: null }));
@@ -845,13 +969,15 @@ function bind() {
       }
     }
   });
-  for (const id of ['restoreSnap', 'restoreTarget']) {
+  for (const id of ['restoreSnap', 'restoreTarget', 'restoreSelect']) {
     const el = document.getElementById(id);
     if (el) el.addEventListener('input', () => {
       if (!restorePreview) return;
       const s = restorePreview.summary;
+      const selNow = document.getElementById('restoreSelect') ? $('#restoreSelect').value.split('\n').map(x => x.trim()).filter(Boolean) : [];
       if ($('#restoreSnap').value.trim() !== s.snapshot ||
-          $('#restoreTarget').value.trim() !== s.target) {
+          $('#restoreTarget').value.trim() !== s.target ||
+          JSON.stringify(selNow) !== JSON.stringify(s.selection || [])) {
         restorePreview = null;
         render(); // dirty capture keeps the typed value, focus, selection
       }
@@ -860,11 +986,16 @@ function bind() {
   const planRestoreBtn = $('#planRestore');
   if (planRestoreBtn) planRestoreBtn.addEventListener('click', async () => {
     if (busyOps.has('planRestore')) return;
+    const snapName = $('#restoreSnap').value.trim();
+    const targetDir = $('#restoreTarget').value.trim();
+    const selectText = document.getElementById('restoreSelect') ? $('#restoreSelect').value : '';
+    const passEl = document.getElementById('snapPass');
+    const passphrase = passEl ? passEl.value : undefined;
     busyOps.add('planRestore');
     disableWithFocusMemory(planRestoreBtn); planRestoreBtn.textContent = 'Comparing…';
     render(); // restore inputs render disabled while comparing
     try {
-      const r = await call(api.planRestore(selectedProfile, $('#restoreSnap').value.trim(), $('#restoreTarget').value.trim()));
+      const r = await call(api.planRestore(selectedProfile, snapName, targetDir, passphrase, selectText));
       restorePreview = { profileId: selectedProfile, token: r.token, summary: r.summary };
       lastResult = null;
     } catch (e) { toast(e.message); }

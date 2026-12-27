@@ -149,6 +149,22 @@ function validateProfile(input, takenIds) {
   if (src.keepSnapshots !== undefined &&
       !(Number.isInteger(src.keepSnapshots) && src.keepSnapshots >= 1 && src.keepSnapshots <= 100))
     errors.push('Snapshots to keep must be a whole number from 1 to 100; it is not silently clamped.');
+  const enc = (src.encryption && typeof src.encryption === 'object') ? src.encryption : {};
+  if (src.encryption !== undefined && (typeof src.encryption !== 'object' || src.encryption === null || Array.isArray(src.encryption) ||
+      (enc.enabled !== undefined && typeof enc.enabled !== 'boolean')))
+    errors.push('Encryption setting must be an object with a true/false enabled flag.');
+  const encryptionEnabled = enc.enabled === true;
+  if (encryptionEnabled && sched.frequency !== undefined && sched.frequency !== 'manual')
+    errors.push('Encrypted snapshots need a passphrase typed in the app, so an encrypted profile cannot run on a schedule. Choose Manual only, or turn encryption off. The passphrase is never stored.');
+  const ret = (src.retention && typeof src.retention === 'object' && !Array.isArray(src.retention)) ? src.retention : {};
+  if (src.retention !== undefined && (typeof src.retention !== 'object' || src.retention === null || Array.isArray(src.retention)))
+    errors.push('Retention policy must be an object.');
+  const retRanges = { keepLast: [1, 100], keepDaily: [0, 366], keepWeekly: [0, 104], keepMonthly: [0, 120] };
+  for (const [k, [lo, hi]] of Object.entries(retRanges))
+    if (ret[k] !== undefined && !(Number.isInteger(ret[k]) && ret[k] >= lo && ret[k] <= hi))
+      errors.push(`Retention ${k} must be a whole number from ${lo} to ${hi}; it is not silently clamped.`);
+  if (ret.autoApply !== undefined && typeof ret.autoApply !== 'boolean')
+    errors.push('Retention auto-apply must be true or false.');
   const frequency = ['manual', 'daily', 'weekly'].includes(sched.frequency) ? sched.frequency : 'manual';
   const time = /^([01]\d|2[0-3]):[0-5]\d$/.test(sched.time || '') ? sched.time : '20:00';
   const weekday = Number.isInteger(sched.weekday) && sched.weekday >= 0 && sched.weekday <= 6 ? sched.weekday : 0;
@@ -158,6 +174,14 @@ function validateProfile(input, takenIds) {
     id, name, sources, destination: destination || '', excludes,
     schedule: { frequency, time, weekday },
     keepSnapshots: keep,
+    encryption: { enabled: encryptionEnabled },
+    retention: {
+      keepLast: Number.isInteger(ret.keepLast) ? ret.keepLast : keep,
+      keepDaily: Number.isInteger(ret.keepDaily) ? ret.keepDaily : 7,
+      keepWeekly: Number.isInteger(ret.keepWeekly) ? ret.keepWeekly : 4,
+      keepMonthly: Number.isInteger(ret.keepMonthly) ? ret.keepMonthly : 6,
+      autoApply: ret.autoApply === true,
+    },
     verifyAfterBackup: src.verifyAfterBackup !== false,
     createdAt: typeof src.createdAt === 'string' ? src.createdAt : new Date().toISOString(),
     lastRunAt: typeof src.lastRunAt === 'string' ? src.lastRunAt : null,
@@ -334,8 +358,12 @@ function sanitizeManifest(raw, limit = MAX_MANIFEST_FILES) {
         !(Number.isFinite(f.mtimeMs) && f.mtimeMs >= 0 && f.mtimeMs <= 253402300799999)) {
       errors.push(`Manifest entry has an invalid modification time: ${rel}`); continue;
     }
+    if (f.blob !== undefined && !(typeof f.blob === 'string' && /^data\/[0-9a-f]{64}\.bfenc$/.test(f.blob))) {
+      errors.push(`Manifest entry has an unsafe encrypted-blob path: ${rel}`); continue;
+    }
     files.push({ rel, size, hash, mtimeMs: Number.isFinite(f.mtimeMs) ? f.mtimeMs : 0,
-      ...(f.mode !== undefined ? { mode: f.mode } : {}) });
+      ...(f.mode !== undefined ? { mode: f.mode } : {}),
+      ...(f.blob !== undefined ? { blob: f.blob } : {}) });
   }
   // Directories (incl. empty ones) are recorded so restore recreates the
   // folder structure, not only files. Older manifests have none.
@@ -411,11 +439,119 @@ function snapshotName(date) {
 }
 const SNAPSHOT_RE = /^\d{4}-\d{2}-\d{2}_\d{6}(-\d+)?$/;
 
-/* Pro architecture placeholder. Entitlements are data only; no Pro
-   checkout is configured. Support uses the official donate-page icon. */
+/* Retention (grandfather-father-son): keep the newest snapshot always,
+   the newest keepLast snapshots, and the newest snapshot of each of the
+   most recent keepDaily days / keepWeekly ISO weeks / keepMonthly months
+   that have snapshots. Everything else is listed for pruning; this pure
+   function deletes nothing. Invalid policy values are errors, never
+   silently clamped. Snapshot dates come from createdAt, else the name. */
+function snapshotDate(snap) {
+  if (snap && typeof snap.createdAt === 'string') {
+    const d = new Date(snap.createdAt);
+    if (Number.isFinite(d.getTime())) return d;
+  }
+  const m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})(\d{2})(\d{2})/.exec((snap && snap.name) || '');
+  return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : null;
+}
+function retentionPlan(snapshots, policy) {
+  const pol = policy && typeof policy === 'object' ? policy : {};
+  const ranges = { keepLast: [1, 100], keepDaily: [0, 366], keepWeekly: [0, 104], keepMonthly: [0, 120] };
+  const errors = [];
+  for (const [k, [lo, hi]] of Object.entries(ranges))
+    if (!(Number.isInteger(pol[k]) && pol[k] >= lo && pol[k] <= hi))
+      errors.push(`Retention ${k} must be a whole number from ${lo} to ${hi}.`);
+  if (errors.length) return { ok: false, errors, keep: [], prune: [] };
+  const dated = (Array.isArray(snapshots) ? snapshots : [])
+    .filter(s => s && typeof s.name === 'string' && SNAPSHOT_RE.test(s.name))
+    .map(s => ({ name: s.name, date: snapshotDate(s) }))
+    .filter(s => s.date)
+    .sort((a, b) => b.date - a.date || b.name.localeCompare(a.name));
+  const reasons = new Map();
+  const keep = (name, why) => {
+    if (!reasons.has(name)) reasons.set(name, []);
+    if (!reasons.get(name).includes(why)) reasons.get(name).push(why);
+  };
+  if (dated.length) keep(dated[0].name, 'newest snapshot (always kept)');
+  dated.slice(0, pol.keepLast).forEach(s => keep(s.name, `among newest ${pol.keepLast}`));
+  const bucket = (keyFn, limit, label) => {
+    const seen = new Set(); let used = 0;
+    for (const s of dated) {
+      const k = keyFn(s.date);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      if (used++ < limit) keep(s.name, label);
+    }
+  };
+  const pad = n => String(n).padStart(2, '0');
+  bucket(d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
+    pol.keepDaily, 'daily retention');
+  bucket(d => { // ISO week key
+    const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+    const day = (t.getUTCDay() + 6) % 7;
+    t.setUTCDate(t.getUTCDate() - day + 3);
+    const firstThu = new Date(Date.UTC(t.getUTCFullYear(), 0, 4));
+    const week = 1 + Math.round(((t - firstThu) / 86400000 - 3 +
+      ((firstThu.getUTCDay() + 6) % 7)) / 7);
+    return `${t.getUTCFullYear()}-W${pad(week)}`;
+  }, pol.keepWeekly, 'weekly retention');
+  bucket(d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}`,
+    pol.keepMonthly, 'monthly retention');
+  return {
+    ok: true, errors: [],
+    keep: dated.filter(s => reasons.has(s.name))
+      .map(s => ({ name: s.name, reasons: reasons.get(s.name) })),
+    prune: dated.filter(s => !reasons.has(s.name)).map(s => s.name),
+  };
+}
+
+/* Selective restore selection: each pattern is an exact relative path,
+   a folder prefix (matches everything under it), or a glob with the same
+   rules as exclude patterns. Absolute/traversal patterns are errors. */
+function selectFiles(files, patterns) {
+  const pats = Array.isArray(patterns) ? patterns : [];
+  const errors = [];
+  if (pats.length > 200) errors.push('At most 200 selection patterns are allowed; extra patterns are not silently dropped.');
+  const clean = [];
+  for (const raw of pats.slice(0, 200)) {
+    const pat = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+    if (!pat) continue;
+    if (pat.length > 4096 || pat.startsWith('/') || pat.includes('\\') || pat.includes('\0') ||
+        pat.split('/').some(seg => seg === '..' || seg === '.'))
+      { errors.push(`Unsafe selection pattern rejected: ${cleanText(String(raw), 120)}`); continue; }
+    clean.push(pat);
+  }
+  if (errors.length) return { ok: false, errors, selected: [], patterns: clean };
+  if (!clean.length) return { ok: true, errors: [], selected: [...files], patterns: [] };
+  const compiled = compileExcludes(clean);
+  const selected = files.filter(f =>
+    clean.some(pat => f.rel === pat || f.rel.startsWith(pat + '/')) ||
+    isExcluded(f.rel, compiled));
+  return { ok: true, errors: [], selected, patterns: clean };
+}
+
+/* Snapshot file search over manifest entries: every whitespace-separated
+   token must appear in the relative path (case-insensitive). Results are
+   capped explicitly with a truncated flag, never silently. */
+function searchFiles(files, query, limit = 500) {
+  const cap = Number.isInteger(limit) && limit >= 1 && limit <= 1000 ? limit : 500;
+  const tokens = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return { ok: false, errors: ['Type something to search for.'], results: [], total: 0, truncated: false };
+  if (tokens.length > 20) return { ok: false, errors: ['Search with at most 20 words.'], results: [], total: 0, truncated: false };
+  const matches = (Array.isArray(files) ? files : []).filter(f => {
+    const rel = String(f.rel || '').toLowerCase();
+    return tokens.every(t => rel.includes(t));
+  });
+  return { ok: true, errors: [], results: matches.slice(0, cap),
+    total: matches.length, truncated: matches.length > cap };
+}
+
+/* Encrypted snapshots, retention policies, selective restore, and
+   snapshot search are free. Entitlements are data only; no Pro checkout
+   is configured. Support uses the official donate-page icon. */
 const ENTITLEMENTS = {
-  free: ['profiles', 'incremental-backup', 'hash-verify', 'restore-preview', 'exclude-rules', 'schedule-info'],
-  pro: ['encrypted-snapshots', 'remote-destinations', 'retention-policies', 'priority-support'],
+  free: ['profiles', 'incremental-backup', 'hash-verify', 'restore-preview', 'exclude-rules', 'schedule-info',
+    'encrypted-snapshots', 'retention-policies', 'selective-restore', 'snapshot-search'],
+  pro: ['remote-destinations', 'priority-support'],
 };
 function hasEntitlement(plan, feature) {
   if (plan === 'pro') return ENTITLEMENTS.free.includes(feature) || ENTITLEMENTS.pro.includes(feature);
@@ -427,5 +563,5 @@ module.exports = {
   cleanText, slugId, normPath, isInside, isForbiddenSystemPath, globToRegExp, compileExcludes, isExcluded,
   validateProfile, nextDue, scheduleState, classify, safeRelPath, sanitizeManifest, validMode,
   classifyRestore, formatBytes, snapshotName, hasEntitlement,
-  mergeScheduledRun, adoptNewerRunState, timerSyncAction,
+  mergeScheduledRun, adoptNewerRunState, timerSyncAction, retentionPlan, selectFiles, searchFiles, snapshotDate,
 };

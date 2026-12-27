@@ -27,6 +27,20 @@ not a web app and needs no account, no network, and no telemetry.
   systemd user timer that runs BackupForge headlessly.
 - **Never deletes without explicit confirmation** — snapshot pruning, profile
   deletion, and restore overwrites all ask first and list what is affected.
+- **Encrypted snapshots (free)** — optional per profile: files and the
+  manifest are encrypted with AES-256-GCM under a passphrase you type
+  (scrypt key derivation, never stored, at least 12 characters). File and
+  folder names are hidden; only the snapshot date, file count, and total
+  size stay visible. Encrypted profiles are manual only.
+- **Retention policies (free)** — keep the newest snapshots plus daily,
+  weekly, and monthly snapshots, with a preview listing exactly what is
+  kept (and why) and what would be deleted. Optional explicit auto-apply
+  after a successful backup; the newest snapshot is never deleted.
+- **Selective restore (free)** — restore one file, a folder, or glob
+  patterns instead of the whole snapshot, still preview-first.
+- **Snapshot search (free)** — find a file path across every snapshot;
+  encrypted snapshots are reported as locked without their passphrase,
+  never as having no matches.
 
 ## Safety model
 
@@ -47,9 +61,10 @@ See [GUIDE.md](GUIDE.md) for the full user guide, and
 
 ## Support and Pro
 
-BackupForge is free to use for local backup. Planned Pro capabilities are
-entitlement architecture only; no Pro checkout is configured yet and there
-is nothing to buy inside the app. To support A.R.J, use the coffee icon in
+BackupForge is free to use for local backup, including encrypted
+snapshots, retention policies, selective restore, and snapshot search.
+Planned Pro capabilities are entitlement architecture only; no Pro
+checkout is configured yet and there is nothing to buy inside the app. To support A.R.J, use the coffee icon in
 the app, which opens the official donate page: https://arj-donate.pages.dev.
 
 ## License and credit
@@ -59,6 +74,25 @@ authored by A.R.J. A person who reports a verified bug may opt in to be
 credited by chosen display name and GitHub profile as a development
 contributor; see [CONTRIBUTING.md](CONTRIBUTING.md). Credit is added only
 with verification and explicit consent, and ownership remains with A.R.J.
+
+## Version 1.0.6 — encrypted snapshots, retention, selective restore, search
+
+Encrypted snapshots, retention policies, selective restore, and snapshot
+search are now free and fully working. Existing profiles, settings, and
+plain snapshots are preserved; encryption is opt-in per profile.
+
+Download BackupForge 1.0.6 (AppImage or .deb, Linux x86_64, unsigned) from the official releases page:
+https://github.com/ARJ-CODEX/backupforge/releases — verify your download against the published `SHA256SUMS` before installing.
+
+## Version 1.0.5 — interface label cleanup
+
+The redundant author label has been removed from the interface. The three
+circular A.R.J link icons (GitHub, A.R.J apps home, and the coffee donate
+icon) remain in the menu footer above © A.R.J. Existing settings and user
+data are preserved.
+
+Download BackupForge 1.0.5 (AppImage or .deb, Linux x86_64, unsigned) from the official releases page:
+https://github.com/ARJ-CODEX/backupforge/releases — verify your download against the published `SHA256SUMS` before installing.
 
 ## Version 1.0.4 — A.R.J links
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.6 — 2026-12-27
+
+- Encrypted snapshots (free, opt-in per profile): AES-256-GCM for files
+  and the manifest, scrypt passphrase derivation, passphrase never stored,
+  file/folder names hidden, wrong passphrase or tampering refused.
+- Retention policies (free): newest + daily/weekly/monthly keeping with
+  a previewed keep/delete list and optional explicit auto-apply.
+- Selective restore (free): exact path, folder, or glob selection with
+  the usual preview and confirmation.
+- Snapshot search (free): path search across all snapshots, with locked
+  encrypted and corrupt snapshots reported honestly.
+- Existing profiles, settings, and plain snapshots are preserved.
+
+## 1.0.5 — 2026-12-27
+
+- Removed the redundant author label from the interface; the A.R.J link
+  icons and © A.R.J remain in the menu footer.
+- Existing settings and user data are preserved.
+
 ## 1.0.4 — 2026-12-26
 
 - A.R.J link icons in the app menu: GitHub, the A.R.J apps home and the coffee donate icon, with © A.R.J below them.

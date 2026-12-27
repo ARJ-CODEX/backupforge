@@ -202,7 +202,7 @@ function summarizePlan(plan) {
     unchangedCount: plan.unchanged.length, skippedCount: plan.skipped.length,
     removedCount: plan.removedSinceLast.length,
     bytesToCopy: plan.bytesToCopy, bytesTotal: plan.bytesTotal,
-    destFreeBytes: plan.destFreeBytes, warnings: plan.warnings, hashEngine: plan.hashEngine,
+    destFreeBytes: plan.destFreeBytes, warnings: plan.warnings, hashEngine: plan.hashEngine, encrypted: !!plan.encrypted,
     sampleLimit: SUMMARY_LIMIT,
     added: sample(plan.added), addedTruncated: plan.added.length > SUMMARY_LIMIT,
     changed: sample(plan.changed), changedTruncated: plan.changed.length > SUMMARY_LIMIT,
@@ -211,6 +211,35 @@ function summarizePlan(plan) {
     skipped: plan.skipped.slice(0, SUMMARY_LIMIT),
     skippedTruncated: plan.skipped.length > SUMMARY_LIMIT,
   };
+}
+
+/* Passphrases and selections from the renderer are validated here and
+   never logged or stored. A passphrase lives only in the in-memory
+   preview plan (15 minutes) and the running job. */
+function cleanPassphrase(v) {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (typeof v !== 'string' || v.length > 1024)
+    throw new Error('Passphrase must be text of at most 1024 characters.');
+  return v;
+}
+function cleanSelection(v) {
+  if (v === undefined || v === null) return [];
+  const lines = Array.isArray(v) ? v : String(v).split('\n');
+  if (lines.length > 200) throw new Error('At most 200 selection patterns are allowed.');
+  return lines.map(x => String(x).slice(0, 4096)).filter(x => x.trim());
+}
+/* Explicit opt-in retention auto-apply, run only after a successful
+   backup and never deleting the snapshot just created. Failures are
+   reported to the caller/history, never hidden behind backup success. */
+async function applyRetentionAuto(profile, protectSnapshot) {
+  if (!profile.retention || profile.retention.autoApply !== true) return null;
+  const preview = await engine.retentionPreview(profile);
+  const targets = preview.prune.filter(n => n !== protectSnapshot);
+  if (!targets.length) return { removed: [], refused: [] };
+  const r = await engine.pruneSnapshots(profile, targets);
+  logHistory({ kind: 'retention', profile: profile.name,
+    detail: `Retention policy auto-applied after backup. Deleted: ${r.removed.join(', ') || 'none'}. Refused: ${r.refused.join(', ') || 'none'}.` });
+  return r;
 }
 
 /* ---------- systemd user timer (schedule) ---------- */
@@ -246,8 +275,8 @@ async function installTimer(profile) {
   // both so an install path containing % or " cannot break or redirect
   // the unit. Profile id is regex-validated in core.
   const exeEscaped = exe.replace(/%/g, '%%').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const service = `[Unit]\nDescription=BackupForge backup for profile ${profile.id} by A.R.J\n\n[Service]\nType=oneshot\nExecStart="${exeEscaped}" --backup-profile ${profile.id}\n`;
-  const timer = `[Unit]\nDescription=BackupForge schedule for profile ${profile.id} by A.R.J\n\n[Timer]\nOnCalendar=${onCalendar(profile)}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n`;
+  const service = `[Unit]\nDescription=BackupForge backup for profile ${profile.id}\n\n[Service]\nType=oneshot\nExecStart="${exeEscaped}" --backup-profile ${profile.id}\n`;
+  const timer = `[Unit]\nDescription=BackupForge schedule for profile ${profile.id}\n\n[Timer]\nOnCalendar=${onCalendar(profile)}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n`;
   await fsp.writeFile(path.join(dir, `${unitName(profile)}.service`), service, 'utf8');
   await fsp.writeFile(path.join(dir, `${unitName(profile)}.timer`), timer, 'utf8');
   const reload = await run('systemctl', ['--user', 'daemon-reload']);
@@ -418,10 +447,10 @@ function registerIpc() {
       note: 'Profile removed. Existing snapshots on disk were kept and can be deleted manually.' +
         (timer.ok ? '' : ` Warning: ${timer.message}`) };
   }));
-  handle('bf:plan-backup', ({ id }) => jobClaim.run('backup preview', async () => {
+  handle('bf:plan-backup', ({ id, passphrase }) => jobClaim.run('backup preview', async () => {
     const p = getProfile(id);
     if (!p) throw new Error('Profile not found.');
-    const plan = await engine.planBackup(p, engineOpts());
+    const plan = await engine.planBackup(p, { ...engineOpts(), passphrase: cleanPassphrase(passphrase) });
     return { token: makePlanToken('backup', p.id, plan), summary: summarizePlan(plan) };
   }));
   handle('bf:run-backup', async ({ id, token }) => {
@@ -453,7 +482,14 @@ function registerIpc() {
         current.lastRunAt = new Date().toISOString();
         current.lastSnapshot = result.snapshot;
         saveStore();
-        logHistory({ kind: 'backup', profile: p.name, detail: `Snapshot ${result.snapshot}: ${result.fileCount} files, ${result.copied} copied, ${result.linked} linked${result.skippedTotal ? `, ${result.skippedTotal} skipped by rule/link` : ''}, verified ${result.verify ? (result.verify.ok ? 'OK' : 'FAILED') : 'skipped'}.` });
+        logHistory({ kind: 'backup', profile: p.name, detail: `Snapshot ${result.snapshot}: ${result.fileCount} files, ${result.copied} copied, ${result.linked} linked${result.encrypted ? ', encrypted' : ''}${result.skippedTotal ? `, ${result.skippedTotal} skipped by rule/link` : ''}, verified ${result.verify ? (result.verify.ok ? 'OK' : 'FAILED') : 'skipped'}.` });
+        try {
+          const retention = await applyRetentionAuto(current, result.snapshot);
+          if (retention) result.retention = retention;
+        } catch (e) {
+          result.retentionError = String(e.message || e).slice(0, 300);
+          logHistory({ kind: 'retention-failed', profile: p.name, detail: `Retention auto-apply failed after snapshot ${result.snapshot}: ${result.retentionError}` });
+        }
         if (win && !win.isDestroyed()) win.webContents.send('bf:job-done', { jobId, ok: true, result });
       } catch (e) {
         logHistory({ kind: 'backup-failed', profile: p.name, detail: String(e.message || e).slice(0, 300) });
@@ -473,22 +509,25 @@ function registerIpc() {
     return { snapshots: await engine.listSnapshots(p),
       partials: await engine.listPartials(p), profileDir: engine.profileDir(p) };
   });
-  handle('bf:verify', ({ id, snapshot }) => jobClaim.run('verification', async () => {
+  handle('bf:verify', ({ id, snapshot, passphrase }) => jobClaim.run('verification', async () => {
     const p = getProfile(id);
     if (!p) throw new Error('Profile not found.');
-    const r = await engine.verifySnapshot(p, snapshot, engineOpts());
+    const r = await engine.verifySnapshot(p, snapshot, { ...engineOpts(), passphrase: cleanPassphrase(passphrase) });
     logHistory({ kind: 'verify', profile: p.name, detail: `Snapshot ${snapshot}: ${r.ok ? 'all hashes match' : 'PROBLEMS FOUND'} (${r.checked} files checked).` });
     return r;
   }));
-  handle('bf:plan-restore', ({ id, snapshot, target }) => jobClaim.run('restore preview', async () => {
+  handle('bf:plan-restore', ({ id, snapshot, target, passphrase, select }) => jobClaim.run('restore preview', async () => {
     const p = getProfile(id);
     if (!p) throw new Error('Profile not found.');
-    const plan = await engine.planRestore(p, snapshot, target, engineOpts());
+    const plan = await engine.planRestore(p, snapshot, target,
+      { ...engineOpts(), passphrase: cleanPassphrase(passphrase), select: cleanSelection(select) });
     const sample = arr => arr.slice(0, SUMMARY_LIMIT).map(f => ({ rel: f.rel, size: f.size }));
     return {
       token: makePlanToken('restore', p.id, plan),
       summary: {
         snapshot: plan.snapshot, target: plan.target,
+        encrypted: !!plan.encrypted, selectedCount: plan.selectedCount,
+        totalFiles: plan.totalFiles, selection: plan.selection || [],
         createCount: plan.create.length, overwriteCount: plan.overwrite.length,
         identicalCount: plan.identical.length,
         directoryCount: (plan.directories || []).length,
@@ -544,6 +583,18 @@ function registerIpc() {
     logHistory({ kind: 'prune', profile: p.name, detail: `Deleted snapshots: ${r.removed.join(', ') || 'none'}. Refused: ${r.refused.join(', ') || 'none'}.` });
     return r;
   }));
+  handle('bf:search-snapshots', ({ id, query, passphrase }) => jobClaim.run('snapshot search', async () => {
+    const p = getProfile(id);
+    if (!p) throw new Error('Profile not found.');
+    if (typeof query !== 'string' || !query.trim() || query.length > 300)
+      throw new Error('Type a search of at most 300 characters.');
+    return engine.searchSnapshots(p, query.trim(), { passphrase: cleanPassphrase(passphrase) });
+  }));
+  handle('bf:retention-preview', async ({ id }) => {
+    const p = getProfile(id);
+    if (!p) throw new Error('Profile not found.');
+    return engine.retentionPreview(p);
+  });
   handle('bf:timer', async ({ id, action }) => {
     const p = getProfile(id);
     if (!p) throw new Error('Profile not found.');
@@ -574,6 +625,12 @@ async function headlessBackup(profileId) {
     const { result } = await jobClaim.run('scheduled backup', async () => {
       const plan = await engine.planBackup(p, engineOpts());
       const result = await engine.executeBackup(p, plan, engineOpts());
+      try {
+        const retention = await applyRetentionAuto(p, result.snapshot);
+        if (retention) result.retention = retention;
+      } catch (e) {
+        console.error(`BackupForge: warning: snapshot ${result.snapshot} is complete, but retention auto-apply failed: ${e.message || e}`);
+      }
       return { plan, result };
     });
     try {
