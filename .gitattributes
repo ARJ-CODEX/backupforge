@@ -1,0 +1,22 @@
+# Normalize text files so Windows and Linux checkouts behave identically
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.wasm binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.zip binary
+*.apk binary
+*.exe binary
+*.jar binary
+*.keystore binary
+*.so binary
+*.gif binary
+*.pdf binary
+*.mp3 binary
+*.wav binary
