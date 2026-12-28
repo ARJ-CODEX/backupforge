@@ -1,0 +1,97 @@
+name: Bug Report
+description: Report a reproducible problem with BackupForge.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve BackupForge. Please search existing issues first, and remove passwords, API keys, tokens, private files, personal data, and other sensitive details from logs and screenshots.
+
+        For a sensitive security issue, do not publish exploit details; ask A.R.J for a private reporting route through the official GitHub account.
+  - type: input
+    id: app-version
+    attributes:
+      label: App version
+      description: Check the release page, README, or the app. Write unknown if you cannot find it.
+      placeholder: "e.g. 1.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Where does the problem happen?
+      options:
+        - Windows
+        - Linux
+        - Android
+        - Web / PWA
+        - Other / Not sure
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: OS or device version
+      description: "For example: Windows 11, Ubuntu 24.04, or Android 15 on a Pixel 8."
+      placeholder: "e.g. Ubuntu 24.04"
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the exact steps that trigger the problem.
+      placeholder: |
+        1. Open ...
+        2. Go to ...
+        3. Select ...
+        4. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should have happened?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead? Include the exact message shown, if any.
+    validations:
+      required: true
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: Frequency
+      description: How often does the problem happen?
+      options:
+        - Every time
+        - Sometimes
+        - Happened once
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Paste relevant logs or drag in screenshots after removing private information.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I am using the latest available version of BackupForge.
+          required: false
+        - label: I removed passwords, tokens, private files, and personal data from this report.
+          required: true

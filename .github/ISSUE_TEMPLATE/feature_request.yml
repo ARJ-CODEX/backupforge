@@ -1,0 +1,63 @@
+name: Feature Request
+description: Suggest an improvement or new feature for BackupForge.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve BackupForge. Please search existing issues first, and keep each request focused on one feature or improvement.
+
+        Do not include passwords, API keys, tokens, private files, or personal data.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What problem are you trying to solve, or what is missing today?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe how you would like BackupForge to work.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workaround or different solution you have tried or considered.
+    validations:
+      required: false
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Which platform would benefit most from this request?
+      options:
+        - All platforms
+        - Windows
+        - Linux
+        - Android
+        - Web / PWA
+        - Other / Not sure
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Add screenshots, mockups, or links that help explain the request. Remove private information first.
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed passwords, tokens, and private information from this request.
+          required: true
