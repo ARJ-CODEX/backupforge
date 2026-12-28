@@ -6,10 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const core = require('../core.js');
 const engine = require('../engine.js');
-const HELPER = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'backupforge-hash');
+const HELPER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'backupforge-hash');
 
 async function tmpdir() { return fsp.mkdtemp(path.join(os.tmpdir(), 'bf-test-')); }
 function profileFor(src, dest, extra = {}) {

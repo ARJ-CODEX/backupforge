@@ -22,5 +22,11 @@ jobs:
           cache-dependency-path: package-lock.json
       - name: Install dependencies
         run: npm ci
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build hashing helper
+        run: |
+          cargo build --release --manifest-path rust/Cargo.toml
+          mkdir -p bin
+          cp rust/target/release/backupforge-hash bin/backupforge-hash
       - name: Run tests
         run: npm test
